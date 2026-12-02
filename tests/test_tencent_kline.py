@@ -7,6 +7,10 @@
 from __future__ import annotations
 
 import datetime
+import json
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
 
 import pandas as pd
 import pytest
@@ -34,6 +38,125 @@ SZ000001_DAY = [
     ["2026-09-02", "11.92", "11.91", "11.99", "11.85", "892248.00", {}, "0.46", "106326.18", "0.00", "0.00"],
     ["2026-09-03", "11.88", "11.88", "12.08", "11.83", "1105134.00", {}, "0.57", "132423.03", "0.00", "0.00"],
 ]
+
+
+@pytest.mark.parametrize("keep_alive, page_size", [(True, 640), (False, 640), (True, 2)])
+def test_fallback_history_reuses_connection_without_sharing_cookies(monkeypatch, keep_alive, page_size):
+    from finmcp.datasource import cn_stock_source, intraday_quote, kline_source
+
+    requests_seen = []
+    connections = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            selection = params["param"][0]
+            _, _, _, end, count, adjust = selection.split(",")
+            adjusted = adjust == "qfq"
+            requests_seen.append((selection, self.headers.get("Cookie"), self.client_address))
+            rows = [row.copy() for row in SZ002875_QFQ if row[0] <= end][-int(count):]
+            if not adjusted and end == "2026-09-04":
+                rows[-1][2] = "13.75"
+            key = "qfqday" if adjusted else "day"
+            body = ("v=" + json.dumps({"data": {"sz002875": {key: rows}}})).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", "previous_page=1; Path=/")
+            if not keep_alive:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    monkeypatch.setenv("KLINE_PROVIDERS", "tencent")
+    monkeypatch.setattr(tencent, "_KLINE_PAGE", page_size)
+    monkeypatch.setattr(tencent, "_passes_akshare_gate", lambda _: True)
+    monkeypatch.setattr(kline_source, "_has_no_gap", lambda _: True)
+    monkeypatch.setattr(intraday_quote, "resolve", lambda *args, **kwargs: None)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        monkeypatch.setattr(tencent, "_KLINE_URL", f"http://127.0.0.1:{server.server_port}/")
+        worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .01})
+        worker.start()
+        try:
+            source = cn_stock_source.CNStockDataSource()
+            for _ in range(2):
+                result = source._fallback_kline_result(
+                    "002875", "2026-09-01", "2026-09-04", "qfq", "SZ002875",
+                )
+                assert result["adjusted"]["收盘"].tolist() == [14.15, 14.08, 13.74, 13.62]
+                assert result["unadj"]["收盘"].tolist() == [14.15, 14.08, 13.74, 13.75]
+                ends = ["2026-09-04"] if page_size == 640 else ["2026-09-04", "2026-09-02", "2026-08-31"]
+                expected = [
+                    (f"sz002875,day,2026-08-12,{end},{page_size},{adjust}", None)
+                    for adjust in ("qfq", "") for end in ends
+                ]
+                query_requests = requests_seen[len(connections) * len(expected):]
+                assert [row[:2] for row in query_requests] == expected
+                assert len({row[2] for row in query_requests}) == (1 if keep_alive else len(expected))
+                connections.append(query_requests[0][2])
+        finally:
+            server.shutdown()
+            worker.join()
+    assert connections[0] != connections[1]
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+def test_failed_history_closes_its_session_and_keeps_fallback_rules(monkeypatch, cancelled):
+    import requests
+
+    from finmcp import request_control
+    from finmcp.datasource import cn_stock_source, intraday_quote, kline_source
+
+    sessions = []
+
+    class Session(requests.Session):
+        closed = False
+
+        def __init__(self):
+            super().__init__()
+            sessions.append(self)
+
+        def get(self, *args, **kwargs):
+            if cancelled:
+                raise request_control.RequestCancelled()
+            raise requests.ConnectionError("fixture: Tencent disconnected")
+
+        def close(self):
+            self.closed = True
+            super().close()
+
+    monkeypatch.setattr(requests, "Session", Session)
+    monkeypatch.setenv("KLINE_PROVIDERS", "tencent,sina")
+    monkeypatch.setattr(tencent, "_passes_akshare_gate", lambda _: True)
+    monkeypatch.setattr(intraday_quote, "resolve", lambda *args, **kwargs: None)
+    monkeypatch.setattr(kline_source, "_has_no_gap", lambda _: True)
+    fallback_calls = []
+
+    def fallback(request):
+        fallback_calls.append(request.adjust)
+        frame = tencent._rows_to_frame(SZ002875_QFQ, "sz002875", "20260901", "20260904")
+        return tencent._finalize_fallback_frame(frame.rename(columns=tencent._COLUMN_MAP), request.code, request.requested_start, "新浪")
+
+    monkeypatch.setattr(kline_source.provider("sina"), "fetch_kline", fallback)
+    source = cn_stock_source.CNStockDataSource()
+    args = ("002875", "2026-09-01", "2026-09-04", "qfq", "SZ002875")
+    for _ in range(2):
+        if cancelled:
+            with pytest.raises(request_control.RequestCancelled):
+                source._fallback_kline_result(*args)
+        else:
+            result = source._fallback_kline_result(*args)
+            assert result["adjusted"]["收盘"].tolist() == [14.15, 14.08, 13.74, 13.62]
+            assert result["unadj"]["收盘"].tolist() == [14.15, 14.08, 13.74, 13.62]
+        assert sessions[-1].closed
+    assert fallback_calls == ([] if cancelled else ["qfq", "none"] * 2)
+    assert len(sessions) == 2
 
 
 def _akshare_reference(pages: list, symbol: str, start_date: str, end_date: str) -> pd.DataFrame:

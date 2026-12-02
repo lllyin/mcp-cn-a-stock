@@ -1082,18 +1082,21 @@ class CNStockDataSource(DataSource):
         - 改成两次并发取能省一半墙钟，但会把对腾讯/新浪的并发翻倍，而它们在同一
           轮里本来就在 Max retries——收益和副作用都说不清量级，所以不动。
         """
+        from .platforms.tencent import kline_connection_scope
+
         request_control.check_cancelled()
-        df = self._fetch_fallback_kline_sync(
-            code, start_date, end_date, adjust, symbol, status
-        )
-        if df is None or df.empty:
-            return None
-        if adjust != "none" and include_unadjusted:
-            df_unadj = self._fetch_fallback_kline_sync(
-                code, start_date, end_date, "none", symbol
+        with kline_connection_scope():
+            df = self._fetch_fallback_kline_sync(
+                code, start_date, end_date, adjust, symbol, status
             )
-        else:
-            df_unadj = df
+            if df is None or df.empty:
+                return None
+            if adjust != "none" and include_unadjusted:
+                df_unadj = self._fetch_fallback_kline_sync(
+                    code, start_date, end_date, "none", symbol
+                )
+            else:
+                df_unadj = df
 
         # 行情只取一次，两个序列共用：复权与否不影响当天这根 bar 的原始价格。
         from . import intraday_quote

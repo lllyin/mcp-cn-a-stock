@@ -42,6 +42,8 @@ AkShare 的 ``get_tx_start_year`` 先查 ``weekTrends``；空就再探一次 320
 from __future__ import annotations
 
 import datetime
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import functools
 import json
 import logging
@@ -70,13 +72,42 @@ _RAW_COLUMNS = [0, 1, 2, 3, 4, 5, 7, 8]
 _FRAME_COLUMNS = ["date", "open", "close", "high", "low", "volume", "turnover", "amount"]
 
 
-def _get_payload(url: str, params: dict) -> dict:
+_history_session = ContextVar("tencent_history_session", default=None)
+
+
+@contextmanager
+def kline_connection_scope():
+    """Keep one connection pool for the Tencent pages of this symbol only."""
+    with ExitStack() as stack:
+        session = None
+
+        def get_session():
+            nonlocal session
+            if session is None:
+                import requests
+
+                session = stack.enter_context(requests.Session())
+            return session
+
+        token = _history_session.set(get_session)
+        try:
+            yield
+        finally:
+            _history_session.reset(token)
+
+
+def _get_payload(url: str, params: dict, *, session=None) -> dict:
     """发一次请求，剥掉 JSONP 外壳。单拎出来是为了测试能不联网注入假响应。"""
     import requests
 
     # AkShare 不给超时，一个挂住的连接会占死线程池里的一个 worker。15s 和同花顺
     # 那个平台一致；这只改失败的形态，不改数据。
-    response = requests.get(url, params=params, timeout=15)
+    if session is None:
+        response = requests.get(url, params=params, timeout=15)
+    else:
+        # Reuse the socket, not cookies from a previous independent GET.
+        session.cookies.clear()
+        response = session.get(url, params=params, timeout=15)
     text = response.text
     try:
         return json.loads(text[text.find("={") + 1:])
@@ -128,7 +159,11 @@ def _fetch_kline_rows(
     以 ``end`` 为锚一页 640 根往前翻，直到最早那根不晚于 ``start``、或页不满、或没有
     更早的数据。腾讯不认的代码在 ``data`` 里没有那个键，这里让 KeyError 原样冒出去。
     """
-    get = (lambda params: _get_payload(_KLINE_URL, params)) if get is None else get
+    if get is None:
+        session_factory = _history_session.get()
+        get = (lambda params: _get_payload(_KLINE_URL, params, session=session_factory())) if session_factory else (
+            lambda params: _get_payload(_KLINE_URL, params)
+        )
     rows: dict = {}
     page_end = end
     for _ in range(_KLINE_MAX_PAGES):
