@@ -264,7 +264,7 @@ wheels = [
 [[package]]
 name = "cn-stock-mcp"
 version = "2.2.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "akshare" },
     { name = "akshare-proxy-patch" },

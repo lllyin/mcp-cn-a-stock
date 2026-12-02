@@ -24,9 +24,9 @@ done
 echo "=== 1/2 安装 Python 依赖 ==="
 if command -v uv > /dev/null 2>&1; then
     if [ "$WITH_DEV" = "1" ]; then
-        uv sync --extra dev
+        uv sync --no-editable --extra dev
     else
-        uv sync
+        uv sync --no-editable
     fi
 else
     # 没有 uv 就用标准 venv + pip，装出来的结果一样，只是慢一些。
