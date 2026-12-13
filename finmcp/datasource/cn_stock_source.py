@@ -413,10 +413,14 @@ def _frame_last_date(frame):
     """帧最后一行的日期（``日期`` 列）。取不到返回 None——无从判断，不是缺失。"""
     if frame is None or len(frame) == 0 or "日期" not in frame.columns:
         return None
-    try:
-        return datetime.strptime(str(frame["日期"].iloc[-1])[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
+    valid_dates = []
+    for value in frame["日期"]:
+        try:
+            valid_dates.append(datetime.strptime(str(value)[:10], "%Y-%m-%d").date())
+        except (TypeError, ValueError):
+            continue
+    today = market_session.now_shanghai().date()
+    return max((day for day in valid_dates if day <= today), default=None)
 
 
 def _fund_flow_last_date(value):
@@ -1427,6 +1431,12 @@ class CNStockDataSource(DataSource):
             slots.release()
 
         records = page.history_records()
+        if page.code and page.code != "".join(ch for ch in symbol if ch.isdigit()):
+            logger.warning(
+                "资金流向页面证券不匹配 requested=%s page=%s",
+                "".join(ch for ch in symbol if ch.isdigit()), page.code,
+            )
+            return None
         if not records:
             # 历史表被拒，但今日栏也许有值——它们是两条不同的端点。只要"今天"
             # 的查询拿今日栏合成一行，本来这次要落到付费网关。

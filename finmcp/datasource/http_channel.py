@@ -385,24 +385,32 @@ def _plain_then_gateway(base_cls, session, method, url, kwargs, track_auth):
 #: configured_order() 会把 eastmoney_gateway 误判成"未注册平台"返回空链，
 #: 通道层据此不让位，网关就在页面之前被通道层自己调用（23:32 日志实证）。
 #: 改成请求路径上 lazy 判定、进程内只算一次：配置在启动时定死，运行期不会变。
-_fflow_gateway_in_chain_cache: Optional[bool] = None
+_fflow_gateway_in_chain_cache: Optional[tuple[bool, bool]] = None
 
 
-def _fflow_gateway_in_chain_cached() -> bool:
+def _fflow_gateway_in_chain_cached(host: Optional[str] = None) -> bool:
     global _fflow_gateway_in_chain_cache
     if _fflow_gateway_in_chain_cache is None:
         _fflow_gateway_in_chain_cache = _fflow_gateway_in_chain()
-    return _fflow_gateway_in_chain_cache
+    value = _fflow_gateway_in_chain_cache
+    if isinstance(value, bool):  # compatibility with older tests and runtime patching
+        return value
+    if host is None:
+        return bool(value[0] or value[1])
+    daily, realtime = value
+    return daily if host == "push2his" else realtime
 
 
-def _fflow_gateway_in_chain() -> bool:
-    """资金流编排链里有没有配网关级。lazy import：http_channel 在数据源导入期
-    就装好，不能在这里提前拖起 provider 注册链。"""
+def _fflow_gateway_in_chain() -> tuple[bool, bool]:
+    """Return daily and realtime chain ownership independently."""
     try:
-        from . import fund_flow_source
-        return "eastmoney_gateway" in fund_flow_source.configured_order()
-    except Exception:  # noqa: BLE001 - 读不到配置就不让位，维持通道层语义
-        return False
+        from . import fund_flow_source, realtime_fund_flow_source
+        return (
+            "eastmoney_gateway" in fund_flow_source.configured_order(),
+            "eastmoney_gateway" in realtime_fund_flow_source.configured_order(),
+        )
+    except Exception:  # noqa: BLE001 - config lookup failure leaves channel fallback enabled
+        return False, False
 
 
 def _gateway_send_with(base_cls, session):
@@ -423,7 +431,8 @@ def _auto_proxy_request(base_cls, session, method, url, kwargs: dict):
     host = (urlsplit(url).hostname or "?").lower()
     if not _in_auto_proxy_scope(host):
         return None
-    if (gateway.path_family(url) == "fflow" and _fflow_gateway_in_chain_cached()
+    if (gateway.path_family(url) == "fflow"
+            and _fflow_gateway_in_chain_cached(host.split(".")[0])
             and gateway.get_gateway_client() is not None):
         # 资金流编排链接了网关级时，fflow 路径让位给它——通道层在这里再拦一次
         # 就是同一请求付两次费。K 线/base_info 没有编排层链，继续走通道层。

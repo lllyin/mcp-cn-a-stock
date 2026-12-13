@@ -322,6 +322,39 @@ class TestHistoricalFundFlow:
         build_historical_fund_flow_data(fp, data, limit=limit)
         return fp.getvalue()
 
+    def test_unpinned_historical_flow_never_renders_future_dates(self, monkeypatch):
+        monkeypatch.setattr(
+            "finmcp.market_session.now_shanghai",
+            lambda: datetime.datetime(2026, 6, 16, 12, 0, tzinfo=datetime.timezone.utc),
+        )
+        data = {
+            "_DS_FUND_FLOW": self._rows(["2026-06-15", "2026-06-16", "2026-06-17"]),
+            "DATE": self._kline_dates(["2026-06-15", "2026-06-16"]),
+        }
+        data["QUERY_DATE"] = "2026-06-16"
+        fp = StringIO()
+        build_historical_fund_flow_data(fp, data, limit=3)
+        output = fp.getvalue()
+
+        assert "2026-06-17" not in output
+        assert "2026-06-16" in output
+
+    def test_future_flow_row_is_not_selected_as_latest_without_query_date(self, monkeypatch):
+        monkeypatch.setattr(
+            "finmcp.market_session.now_shanghai",
+            lambda: datetime.datetime(2026, 6, 16, 12, 0, tzinfo=datetime.timezone.utc),
+        )
+        data = {
+            "_DS_FUND_FLOW": self._rows(["2026-06-15", "2026-06-17"]),
+            "DATE": self._kline_dates(["2026-06-15", "2026-06-16"]),
+        }
+        data["QUERY_DATE"] = None
+        fp = StringIO()
+        build_historical_fund_flow_data(fp, data, limit=1)
+
+        assert "2026-06-17" not in fp.getvalue()
+        assert "| 2026-06-15 |" in fp.getvalue()
+
     def test_short_supply_says_how_many_rows_are_missing(self):
         """上游只给到 1 行、K 线却有 60 个交易日：报告必须自己讲出来，
         不能让读者以为这一行就是 60 行。"""

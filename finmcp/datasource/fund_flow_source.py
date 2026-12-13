@@ -510,7 +510,15 @@ def fund_flow_supply(flow_dates, kline_dates, limit: int,
     """
     limit = int(limit or 0)
     dates = list(flow_dates) if flow_dates is not None else []
-    kept = [i for i, day in enumerate(dates) if query_ns is None or day <= query_ns]
+    if query_ns is None:
+        from .. import market_session
+
+        today_ns = date_to_ns(market_session.now_shanghai().date().isoformat())
+        kept = [i for i, day in enumerate(dates) if day <= today_ns]
+        kline = [d for d in kline_dates if d <= today_ns] if kline_dates is not None else []
+    else:
+        kept = [i for i, day in enumerate(dates) if day <= query_ns]
+        kline = [d for d in kline_dates if d <= query_ns] if kline_dates is not None else []
     if limit <= 0:
         kept = []
     else:
@@ -518,7 +526,6 @@ def fund_flow_supply(flow_dates, kline_dates, limit: int,
     if kline_dates is None or limit <= 0:
         want = 0
     else:
-        kline = [d for d in kline_dates if query_ns is None or d <= query_ns]
         want = min(limit, len(kline))
     return FundFlowSupply(indices=tuple(kept), want=want)
 

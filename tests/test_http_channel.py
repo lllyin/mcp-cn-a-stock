@@ -1,5 +1,7 @@
 """Outbound HTTP channel mode resolution and installation tests."""
 
+import os
+
 import builtins
 import importlib
 import logging
@@ -1299,7 +1301,7 @@ def test_channel_yields_fflow_when_the_orchestration_has_a_gateway(monkeypatch):
             calls.append(1)
             return types.SimpleNamespace(status_code=200)
 
-    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", True)
+    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", (True, False))
     fflow = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
     kline = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 
@@ -1309,3 +1311,25 @@ def test_channel_yields_fflow_when_the_orchestration_has_a_gateway(monkeypatch):
     # kline 路径不受让位影响
     assert channel._auto_proxy_request(Original, object(), "GET", kline, {}) is not None
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("daily,minute", [(True, False), (False, True), (True, True), (False, False)])
+def test_auto_gateway_ownership_is_independent_for_day_and_minute(monkeypatch, daily, minute):
+    _, transport = _enable_auto_proxy(monkeypatch)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "eastmoney_gateway" if daily else "eastmoney")
+    monkeypatch.setenv("REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_gateway" if minute else "eastmoney")
+    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", None)
+
+    class Original:
+        @staticmethod
+        def request(session, method, url, **kwargs):
+            return types.SimpleNamespace(status_code=200)
+
+    for host, path, url, owned in (
+        ("push2his", "daykline", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get", daily),
+        ("push2", "kline", "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get", minute),
+    ):
+        channel._auto_proxy_state(f"{host}.eastmoney.com")["active"] = True
+        response = channel._auto_proxy_request(Original, object(), "GET", url, {})
+        assert (response is None) == owned
+    assert transport.auth_calls == int(not (daily and minute))

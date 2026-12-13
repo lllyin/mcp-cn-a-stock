@@ -1460,6 +1460,11 @@ async def fetch_today_page(symbol: str) -> FundFlowPage:
     return await fetch_page_shared(symbol, require_today=True, bypass_breaker=True)
 
 
+async def fetch_realtime_page(symbol: str) -> FundFlowPage:
+    """Fetch today's page block using the normal realtime breaker policy."""
+    return await fetch_page_shared(symbol, require_today=True)
+
+
 async def _fetch_single_with_context(symbol: str) -> dict:
     try:
         page = await fetch_page_shared(symbol, require_today=True)

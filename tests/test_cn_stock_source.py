@@ -177,6 +177,7 @@ async def test_technical_requirements_skip_unused_sources(monkeypatch):
     def fake_kline(code, start_date, end_date, adjust, symbol, include_unadjusted, *args):
         calls.append(("kline", include_unadjusted))
         frame = _sample_kline_frame()
+        frame.loc[frame.index[-1], "日期"] = datetime.date.fromisoformat(end_date)
         return {"adjusted": frame, "unadj": frame, "adjust_type": adjust}
 
     def fake_realtime(code, symbol):
@@ -1305,7 +1306,7 @@ def test_simple_kline_returns_none_for_a_quiet_window(monkeypatch):
 # --- 资金流向页面兜底 --------------------------------------------------------
 
 
-def _page_fallback_datasource(monkeypatch, fund_flow_result):
+def _page_fallback_datasource(monkeypatch, fund_flow_result, *, end_date="2026-06-16"):
     """装好一个除资金流向外都成功的数据源。"""
     datasource = CNStockDataSource()
 
@@ -1333,6 +1334,86 @@ def _captured_page():
 
     fixture = Path(__file__).parent / "fixtures" / "eastmoney_zjlx_300408.html"
     return parse_fund_flow_page(fixture.read_text(encoding="utf-8"))
+
+
+@pytest.mark.asyncio
+async def test_page_for_another_security_is_rejected_and_gateway_fallback_continues(monkeypatch):
+    datasource = _page_fallback_datasource(
+        monkeypatch, source_module._fetch_failure("fund_flow"), end_date="2026-09-03"
+    )
+    from finmcp.datasource import realtime_ff
+    from finmcp.datasource.fund_flow_page import parse_fund_flow_page
+
+    from pathlib import Path
+    html = (Path(__file__).parent / "fixtures" / "eastmoney_zjlx_300408.html").read_text(encoding="utf-8")
+    wrong = parse_fund_flow_page(html)
+    assert wrong.code == "300408"
+    attempts = []
+
+    async def wrong_page(symbol):
+        attempts.append("page")
+        return wrong
+
+    monkeypatch.setattr(realtime_ff, "fetch_history_page", wrong_page)
+    monkeypatch.setattr(realtime_ff, "fetch_today_page", wrong_page)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "fund_flow_page,eastmoney_gateway")
+
+    def gateway(code, symbol, need=None, order=None):
+        if order == ("eastmoney_gateway",):
+            attempts.append("gateway")
+            return {"fund_flow": _fund_flow_frame_of(4), "complete": True,
+                    "provider": "eastmoney_gateway"}
+        return source_module._fetch_failure("fund_flow")
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", gateway)
+    result = await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2026-06-13", "2026-09-03",
+        requirements=FetchRequirements(fund_flow_page=True, fund_flow_rows=4),
+    )
+    assert attempts == ["page", "gateway"]
+    assert result.fund_flow_history["DATE"] is not None
+
+
+def test_frame_last_date_skips_null_rows_and_future_dates(monkeypatch):
+    import pandas as pd
+
+    monkeypatch.setattr(
+        "finmcp.market_session.now_shanghai",
+        lambda: datetime.datetime(2026, 6, 16, 12, 0, tzinfo=datetime.timezone.utc),
+    )
+    frame = pd.DataFrame({"日期": ["2026-06-15", None, "2026-06-17"]})
+
+    assert source_module._frame_last_date(frame) == datetime.date(2026, 6, 15)
+
+
+def test_fund_flow_supply_ignores_future_rows_without_a_pinned_date(monkeypatch):
+    from finmcp.datasource import fund_flow_source
+
+    monkeypatch.setattr(
+        "finmcp.market_session.now_shanghai",
+        lambda: datetime.datetime(2026, 6, 16, 12, 0, tzinfo=datetime.timezone.utc),
+    )
+    dates = [fund_flow_source.date_to_ns(day) for day in
+             ("2026-06-15", "2026-06-16", "2026-06-17")]
+    supply = fund_flow_source.fund_flow_supply(dates, dates[:2], 2)
+
+    assert supply.indices == (1, 0)
+
+
+def test_fund_flow_supply_ignores_rows_after_the_query_date():
+    from finmcp.datasource import fund_flow_source
+
+    future = fund_flow_source.date_to_ns("2026-06-17")
+    query = fund_flow_source.date_to_ns("2026-06-16")
+    supply = fund_flow_source.fund_flow_supply(
+        [fund_flow_source.date_to_ns(day) for day in
+         ("2026-06-15", "2026-06-16", "2026-06-17")],
+        [fund_flow_source.date_to_ns(day) for day in ("2026-06-15", "2026-06-16")],
+        2,
+        query,
+    )
+    assert supply.rows == 2
+    assert future not in supply.indices
 
 
 @pytest.mark.asyncio

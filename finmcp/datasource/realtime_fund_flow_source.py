@@ -22,6 +22,7 @@ from __future__ import annotations
 import datetime
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass, replace
 from typing import Optional
@@ -36,7 +37,7 @@ logger = logging.getLogger("finmcp")
 
 CAPABILITY = "realtime_fund_flow"
 PROVIDER_ORDER_ENV = "REALTIME_FUND_FLOW_PROVIDERS"
-DEFAULT_PROVIDER_ORDER = ("eastmoney_delay", "eastmoney", "eastmoney_gateway")
+DEFAULT_PROVIDER_ORDER = ("eastmoney_delay", "eastmoney")
 
 #: 一次分钟线阶段的传输超时。与平台里的 ``MINUTE_TIMEOUT_SECONDS`` 同一个数——
 MINUTE_STAGE_TIMEOUT_SECONDS = 15.0
@@ -82,7 +83,10 @@ cache.register_namespace(cache.Namespace(
 
 
 def configured_order() -> tuple:
-    return pf.configured_order(CAPABILITY, PROVIDER_ORDER_ENV, DEFAULT_PROVIDER_ORDER)
+    raw = pf.configured_order(CAPABILITY, PROVIDER_ORDER_ENV, DEFAULT_PROVIDER_ORDER)
+    if "eastmoney_gateway" in raw and PROVIDER_ORDER_ENV not in os.environ:
+        return tuple(name for name in raw if name != "eastmoney_gateway")
+    return raw
 
 
 def _fetch_order(order: tuple, request: FundFlowRequest, status: Optional[dict]) -> Optional[RealtimeFundFlow]:

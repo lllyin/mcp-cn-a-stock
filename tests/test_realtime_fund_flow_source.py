@@ -67,9 +67,7 @@ def test_no_minute_rows_is_none(monkeypatch, payload):
 
 def test_the_delay_platform_declares_the_capability():
     assert {"fund_flow", "realtime_fund_flow"} <= pf.get("eastmoney_delay").capabilities
-    assert rt.DEFAULT_PROVIDER_ORDER == (
-        "eastmoney_delay", "eastmoney", "eastmoney_gateway",
-    )
+    assert rt.DEFAULT_PROVIDER_ORDER == ("eastmoney_delay", "eastmoney")
 
 
 # --- 第二分钟源：push2 与 push2delay 同口径 ---------------------------------------
@@ -667,6 +665,49 @@ def _install_page(monkeypatch, *, missing=(), attempted=None):
     monkeypatch.setattr(realtime_ff, "fetch_page_shared", load_page)
     monkeypatch.setattr(research, "get_fund_flow", legacy_page)
     return page
+
+
+@pytest.mark.asyncio
+async def test_page_first_consumes_completed_prefetch_without_reopening_page(monkeypatch, configured_realtime):
+    import asyncio
+    from finmcp.datasource import realtime_ff
+
+    page = _install_page(monkeypatch)
+    loads = 0
+
+    async def fetch_once(symbol, **kwargs):
+        nonlocal loads
+        loads += 1
+        return page
+
+    async def legacy(*args, **kwargs):
+        raise AssertionError("configured renderer must use parsed prefetch")
+
+    async def load_direct(symbol, **kwargs):
+        nonlocal loads
+        loads += 1
+        return None
+
+    monkeypatch.setattr(realtime_ff, "fetch_realtime_page", fetch_once)
+    monkeypatch.setattr(research, "get_fund_flow", legacy)
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(None))
+    live = research.start_realtime_fund_flow_prefetch("SH000001")
+    assert live is not None
+    await live.task
+    monkeypatch.setattr(realtime_ff, "fetch_page_shared", load_direct)
+    fp = StringIO()
+    await research.build_trading_data(fp, "SH000001", configured_realtime, realtime_fund_flow=live)
+    assert "当日主力净流入: 1.00亿  主力净占比: 0.00%" in fp.getvalue()
+    assert loads == 1
+
+
+def test_implicit_realtime_gateway_requires_operator_opt_in(monkeypatch):
+    monkeypatch.delenv(rt.PROVIDER_ORDER_ENV, raising=False)
+    monkeypatch.setattr(rt.pf, "configured_order", lambda *args: (*rt.DEFAULT_PROVIDER_ORDER, "eastmoney_gateway"))
+    monkeypatch.setenv("AKSHARE_PROXY_ENABLED", "0")
+    assert "eastmoney_gateway" not in rt.configured_order()
+    monkeypatch.setenv(rt.PROVIDER_ORDER_ENV, "eastmoney_delay,eastmoney_gateway")
+    assert rt.configured_order()[-1] == "eastmoney_gateway"
 
 
 @pytest.mark.asyncio

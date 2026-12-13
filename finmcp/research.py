@@ -761,7 +761,8 @@ def _print_page_flow_rows(fp: TextIO, target_code: str, data: Dict[str, ndarray]
 
 
 async def _print_configured_realtime_chain(
-    fp: TextIO, symbol: str, data: Dict[str, ndarray], order: tuple
+    fp: TextIO, symbol: str, data: Dict[str, ndarray], order: tuple,
+    realtime_fund_flow: Optional["RealtimeFundFlowPrefetch"] = None,
 ) -> bool:
     """按 ``REALTIME_FUND_FLOW_PROVIDERS`` 的顺序取盘中五档，任何一级满足就停。
 
@@ -799,7 +800,17 @@ async def _print_configured_realtime_chain(
             continue
         tried.add(name)
         if name == "fund_flow_page":
-            page = await _await_realtime_stage(_realtime_page(target_code), deadline)
+            if (realtime_fund_flow is not None
+                    and realtime_fund_flow.target_code == target_code
+                    and realtime_fund_flow.parsed_page):
+                try:
+                    page = await _await_realtime_stage(
+                        asyncio.shield(realtime_fund_flow.task), deadline
+                    )
+                except Exception:
+                    page = None
+            else:
+                page = await _await_realtime_stage(_realtime_page(target_code), deadline)
             if page is None:
                 continue
             page_res = realtime_ff._page_to_realtime_dict(target_code, page)
@@ -947,6 +958,8 @@ def build_historical_fund_flow_data(
         return
 
     query_ns = fund_flow_source.date_to_ns(data.get("QUERY_DATE"))
+    if query_ns is None:
+        query_ns = fund_flow_source.date_to_ns(market_session.now_shanghai().date().isoformat())
     supply = fund_flow_source.fund_flow_supply(dates, data.get("DATE"), limit, query_ns)
     if not supply.indices:
         return
@@ -1036,10 +1049,11 @@ def resolve_realtime_fund_flow_target(symbol: str) -> Optional[str]:
 
 @dataclass
 class RealtimeFundFlowPrefetch:
-    """A live fund-flow scrape started in parallel with the base-data fetch."""
+    """A request-local prefetch retaining parsed page or legacy JSON data."""
 
     target_code: str
-    task: "asyncio.Task[str]"
+    task: "asyncio.Task"
+    parsed_page: bool = False
 
     def discard(self) -> None:
         """Drop an unused prefetch without leaving an unretrieved task exception."""
@@ -1068,16 +1082,16 @@ def start_realtime_fund_flow_prefetch(
         return None
     order = realtime_fund_flow_source.configured_order()
     if "fund_flow_page" in order and order[0] != "fund_flow_page":
-        # 显式把页面排在分钟线之后：前面那一级满足时页面根本不该加载。预取会在
-        # 基础行情那几秒里就拉起 Chromium，等于给每次请求都付一次浏览器的钱，
-        # 短路就落空了。页面第一或不在实时顺序里（默认路径由页面分支直接抓）
-        # 时照旧提前启动，与基础行情并行。
+        # A later page position must not start before the earlier minute provider resolves.
         return None
+    parsed_page = "fund_flow_page" in order and order[0] == "fund_flow_page"
+    async def load():
+        if parsed_page:
+            return await realtime_ff.fetch_realtime_page(target_code)
+        return await get_fund_flow([target_code], keep_alive_on_cancel=False)
+
     return RealtimeFundFlowPrefetch(
-        target_code,
-        asyncio.create_task(
-            get_fund_flow([target_code], keep_alive_on_cancel=False)
-        ),
+        target_code, asyncio.create_task(load()), parsed_page=parsed_page
     )
 
 
@@ -1207,7 +1221,7 @@ async def build_trading_data(
             elif "fund_flow_page" in order:
                 # 显式把页面写进实时顺序才走这里。顺序由配置决定，某一级满足就停，
                 # 全部没给才退回日表当天行——与默认路径的兜底一致。
-                if not await _print_configured_realtime_chain(fp, symbol, data, order):
+                if not await _print_configured_realtime_chain(fp, symbol, data, order, realtime_fund_flow):
                     if not print_api_fund_flow_if_today(fp, data):
                         print("- 盘中实时数据暂时不可用", file=fp)
             else:
