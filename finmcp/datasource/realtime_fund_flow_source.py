@@ -23,7 +23,7 @@ import datetime
 import logging
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 from .. import cache, market_session, request_control
@@ -39,13 +39,7 @@ PROVIDER_ORDER_ENV = "REALTIME_FUND_FLOW_PROVIDERS"
 DEFAULT_PROVIDER_ORDER = ("eastmoney_delay", "eastmoney", "eastmoney_gateway")
 
 #: 一次分钟线阶段的传输超时。与平台里的 ``MINUTE_TIMEOUT_SECONDS`` 同一个数——
-#: 链的总预算按它推导，两个值分家会让预算算少了。
 MINUTE_STAGE_TIMEOUT_SECONDS = 15.0
-
-#: 链的总预算在"最多 N 个分钟线平台 × 单次超时"之上再留的余量。缓存单飞等待
-#: （``cache._INFLIGHT_WAIT_SECONDS`` = 30s）是最长的那一段：某个平台正在被
-#: 另一个调用拉取时，这一级要等它出结果而不是重复发请求。
-_CHAIN_WAIT_ALLOWANCE_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -96,11 +90,14 @@ def _fetch_order(order: tuple, request: FundFlowRequest, status: Optional[dict])
     if resolved is None:
         return None
     flow = resolved.value
-    return flow if flow.source else RealtimeFundFlow(**{**flow.__dict__, "source": resolved.source})
+    if not isinstance(flow, RealtimeFundFlow):
+        return None
+    return flow if flow.source else replace(flow, source=resolved.source)
 
 
 def _fetch_within_budget(
-    order: tuple, request: FundFlowRequest, status: Optional[dict]
+    order: tuple, request: FundFlowRequest, status: Optional[dict],
+    *, day: Optional[datetime.date] = None, deadline: Optional[float] = None,
 ) -> Optional[RealtimeFundFlow]:
     """按顺序问，但整条链共用一个截止时间。
 
@@ -111,23 +108,24 @@ def _fetch_within_budget(
 
     只对分钟线平台这样：``fund_flow_page`` 是编排层的事，不在这个顺序里执行。
     """
-    deadline = time.monotonic() + effective_budget_seconds(order)
-    for name in order:
+    if deadline is None:
+        deadline = time.monotonic() + effective_budget_seconds(order)
+    for name in dict.fromkeys(order):
         if name == "fund_flow_page":
             continue
-        flow = resolve_stage(name, request, status=status, deadline=deadline)
+        flow = resolve_stage(name, request, status=status, deadline=deadline, day=day)
         if flow is not None:
             return flow
     return None
 
 
-def resolve(request: FundFlowRequest, *, status: Optional[dict] = None) -> Optional[RealtimeFundFlow]:
-    """取一份当日累计资金流。取不到返回 None，调用方按"暂无"处理，不抛。"""
-    order = configured_order()
-    entry = cache.get_or_load(
-        CACHE_NAMESPACE, request.secid, lambda: _fetch_within_budget(order, request, status)
-    )
-    return None if entry is None else entry.value
+def resolve(
+    request: FundFlowRequest, *, status: Optional[dict] = None,
+    day: Optional[datetime.date] = None, deadline: Optional[float] = None,
+) -> Optional[RealtimeFundFlow]:
+    """取一份当日累计资金流。只缓存单源结果，每次按配置重新仲裁。"""
+    order = tuple(name for name in configured_order() if name != "fund_flow_page")
+    return _fetch_within_budget(order, request, status, day=day, deadline=deadline)
 
 
 def resolve_stage(
@@ -136,6 +134,7 @@ def resolve_stage(
     *,
     status: Optional[dict] = None,
     deadline: Optional[float] = None,
+    day: Optional[datetime.date] = None,
 ) -> Optional[RealtimeFundFlow]:
     """只问配置里的某一个平台。
 
@@ -158,17 +157,34 @@ def resolve_stage(
     else:
         remaining = None
 
-    def load() -> Optional[RealtimeFundFlow]:
-        if remaining is None:
-            return _fetch_order((name,), request, status)
-        try:
-            with request_control.budget_scope(remaining):
-                return _fetch_order((name,), request, status)
-        except request_control.BudgetExceeded:
-            logger.info("实时资金流 %s 预算用尽 secid=%s", name, request.secid)
-            return None
+    def usable(flow: RealtimeFundFlow) -> bool:
+        return is_usable(flow, day)
 
-    entry = cache.get_or_load(CACHE_NAMESPACE, f"{request.secid}:{name}", load)
+    def load() -> Optional[RealtimeFundFlow]:
+        if deadline is not None and deadline - time.monotonic() <= _MIN_STAGE_SECONDS:
+            return None
+        request_control.check_cancelled()
+        flow = _fetch_order((name,), request, status)
+        request_control.check_cancelled()
+        if flow is not None and not usable(flow):
+            logger.info("实时分钟线不可用 source=%s secid=%s", name, request.secid)
+            return None
+        return flow
+
+    def read():
+        return cache.get_or_load(CACHE_NAMESPACE, f"{request.secid}:{name}", load, usable=usable)
+
+    try:
+        if remaining is None:
+            entry = read()
+        else:
+            with request_control.budget_scope(remaining):
+                entry = read()
+    except request_control.BudgetExceeded:
+        logger.info("实时资金流 %s 预算用尽 secid=%s", name, request.secid)
+        return None
+    if deadline is not None and time.monotonic() >= deadline:
+        return None
     return None if entry is None else entry.value
 
 
@@ -178,73 +194,44 @@ _MIN_STAGE_SECONDS = 0.05
 
 
 def chain_budget_seconds(order: tuple) -> float:
-    """一条实时链最坏要用多久。报告的编排层拿它给整条链设一个总上界。
+    """现有传输、单飞和页面等待的串行上限；不按分位数裁掉后备源。"""
+    from . import http_channel, realtime_ff
 
-    按**最大值**定，不按分位数（AGENTS §五）。每一级按它自己的最坏情况计：
-
-    - 直连分钟线（``eastmoney_delay`` / ``eastmoney``）：传输超时
-      ``MINUTE_STAGE_TIMEOUT_SECONDS``；若这一级正有另一个调用在拉，它是缓存单飞里
-      的等待者，最多再等 ``_CHAIN_WAIT_ALLOWANCE_SECONDS``。两者不同时发生
-      （等待者自己不发请求），取大的那个。
-    - 网关（``eastmoney_gateway``）：**不能用传输超时估**。它每换一个出口都要先认证
-      再发送，失败还要重试，最坏耗时是 ``GatewayClient.leader_budget(timeout)``——
-      实测约 105s，是 15s 的七倍。用 15s 会把链尾低估一个量级。
-    - ``fund_flow_page``：不在这个函数里算。页面有自己那组预算
-      （``FUND_FLOW_PAGE_REQUEST_BUDGET_SECONDS`` 等），而且一次请求里所有标的
-      共享同一份，不能按标的再乘一遍。
-
-    链上重复写同一个平台只算一次：编排层对分钟线平台按名字去重（链上的重复
-    没有意义，那一级没有自己的预算），所以 ``order`` 里的重复不放大这个值。
-
-    这个函数算的是**各级最坏值之和**，给"这条链理论上可能花多久"一个答案。
-    实际执行的截止时间还要受 ``FUND_FLOW_REALTIME_BUDGET_SECONDS`` 约束：
-    两者取小的那个，见 ``effective_budget_seconds``。
-    """
-    minute_stages = {
-        name for name in order
-        if name != "fund_flow_page" and name in pf.registered(CAPABILITY)
-    }
-    if not minute_stages:
-        return 0.0
-    direct = max(MINUTE_STAGE_TIMEOUT_SECONDS, _CHAIN_WAIT_ALLOWANCE_SECONDS)
-    gateway_in_order = "eastmoney_gateway" in minute_stages
-    gateway_stage = 0.0
-    if gateway_in_order:
-        client = gateway.get_gateway_client()
-        if client is not None:
-            gateway_stage = client.leader_budget(minute_timeout())
-        else:
-            # 没配网关时这一级不发请求，只按一次直连的超时计（gateway_request 立刻返回）。
-            gateway_stage = direct
-    return (len(minute_stages) - int(gateway_in_order)) * direct + gateway_stage
+    plain = request_control.timeout_seconds(MINUTE_STAGE_TIMEOUT_SECONDS)
+    managed = http_channel.installed_mode() == "impersonate"
+    total = 0.0
+    for name in dict.fromkeys(order):
+        if name == "fund_flow_page":
+            total += realtime_ff.realtime_page_budget_seconds()
+        elif name == "eastmoney_gateway":
+            client = gateway.get_gateway_client()
+            if client is not None:
+                leader = client.leader_budget(minute_timeout())
+                # 显式网关 follower 最迟可等一个完整 leader，再尝试成为 leader。
+                total += cache._INFLIGHT_WAIT_SECONDS + 2 * leader
+        elif name == "eastmoney" and managed:
+            total += cache._INFLIGHT_WAIT_SECONDS + http_channel._http_budget_seconds(
+                {"timeout": MINUTE_STAGE_TIMEOUT_SECONDS},
+                http_channel.IMPERSONATE_RETRY, http_channel.IMPERSONATE_TIMEOUT_SECONDS,
+            )
+        elif name in pf.registered(CAPABILITY):
+            total += cache._INFLIGHT_WAIT_SECONDS + plain
+    return total
 
 
 def effective_budget_seconds(order: tuple) -> float:
-    """这条链实际执行用的总预算。
-
-    各级最坏值之和是一个**上界**，但把上界直接当成截止时间等于没有上限：默认配置下
-    三级累加约 165s，一次 ``brief`` 就变成分钟级。所以再与配置的总预算取小：
-
-    - ``FUND_FLOW_REALTIME_BUDGET_SECONDS`` > 0 时它是硬上限；
-    - 配 0 表示不限，退回各级最坏值之和（只用于排查"是不是预算把它砍了"）。
-
-    用尽后按"页面部分值 → 日表当天行 → 暂无"收尾，不会因为超预算就少印已经拿到的档。
-    """
+    """显式正值收紧结构上限；0（包括未配置）保留各级预算。"""
     structural = chain_budget_seconds(order)
-    if FUND_FLOW_REALTIME_BUDGET_SECONDS <= 0:
-        return structural
-    return min(structural, FUND_FLOW_REALTIME_BUDGET_SECONDS) if structural else 0.0
+    if FUND_FLOW_REALTIME_BUDGET_SECONDS > 0:
+        return min(structural, FUND_FLOW_REALTIME_BUDGET_SECONDS)
+    return structural
 
 
 def minute_timeout():
-    """一次分钟线请求的 timeout 对象，供网关按它算最坏耗时。
+    """显式网关使用的传输超时（不含等待和认证）。"""
+    from .http_channel import EASTMONEY_FALLBACK_TIMEOUT_SECONDS
 
-    与平台里发给 ``requests.get`` 的值同源（``platforms.eastmoney.MINUTE_TIMEOUT_SECONDS``），
-    两个数分家会让预算算少。
-    """
-    return request_control.capped_timeout(
-        MINUTE_STAGE_TIMEOUT_SECONDS, MINUTE_STAGE_TIMEOUT_SECONDS
-    )
+    return request_control.capped_timeout(MINUTE_STAGE_TIMEOUT_SECONDS, EASTMONEY_FALLBACK_TIMEOUT_SECONDS)
 
 
 #: 分时线在每根 K 线收口之后才更新，收盘那一刻上游还要整理一会儿。分钟线最后一根
@@ -267,7 +254,7 @@ def expected_minute_time(now: Optional[datetime.datetime] = None) -> datetime.da
         return datetime.datetime.combine(previous, market_session.CLOSE)
     if clock.time() < market_session.LUNCH_START:
         return clock.replace(second=0, microsecond=0)
-    if clock.time() < market_session.LUNCH_END:
+    if clock.time() < datetime.time(13, 1):
         return datetime.datetime.combine(day, datetime.time(11, 30))
     if clock.time() < market_session.CLOSE:
         return clock.replace(second=0, microsecond=0)
@@ -284,14 +271,7 @@ def _parse_observed(text: str) -> Optional[datetime.datetime]:
 def is_usable(
     flow: RealtimeFundFlow, day: Optional[datetime.date], *, now: Optional[datetime.datetime] = None
 ) -> bool:
-    """这一行能不能当"当日实时"印出来。
-
-    三条：五档都是有限数；日期等于报告的数据日期（不能把昨天或更早的累计印成
-    当日）；最后一根不落后于此刻应到的那一根太多（软过期拿回来的旧值不算）。
-
-    ``day`` 为 None 时不判日期——报告没有数据日期时本来也没有"当日"可言，宁可
-    用能拿到的数（那是渲染层的历史行为），只挡住陈旧和非有限值。
-    """
+    """五档有限、报告日期和会话对齐，且不领先或滞后过多交易分钟。"""
     values = (flow.main_net, flow.xl_net, flow.l_net, flow.m_net, flow.s_net)
     if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
                and math.isfinite(v) for v in values):
@@ -299,11 +279,20 @@ def is_usable(
     observed = _parse_observed(flow.time)
     if observed is None:
         return False
-    if day is not None and observed.date() != day:
+    expected = expected_minute_time(now)
+    if observed.date() != (day or expected.date()) or observed.date() != expected.date():
         return False
-    if observed < expected_minute_time(now) - _MINUTE_LAG_TOLERANCE:
+    morning_end = datetime.datetime.combine(expected.date(), market_session.LUNCH_START)
+    afternoon_open = datetime.datetime.combine(expected.date(), market_session.LUNCH_END)
+    if observed > expected or not (
+        datetime.time(9, 31) <= observed.time() <= market_session.LUNCH_START
+        or market_session.LUNCH_END < observed.time() <= market_session.CLOSE
+    ):
         return False
-    return True
+    lag = expected - observed
+    if observed <= morning_end and expected > afternoon_open:
+        lag -= afternoon_open - morning_end
+    return lag <= _MINUTE_LAG_TOLERANCE
 
 
 __all__ = [

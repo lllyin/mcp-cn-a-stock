@@ -32,7 +32,7 @@ os.environ.setdefault(
 os.environ.setdefault("CACHE_ENABLED", "0")
 
 # 各取数能力的来源顺序回到代码默认值。``finmcp.config`` 导入时会 ``load_dotenv()``，
-# 而 ``.env`` 是**当前环境**的部署配置、不入库：里面写了什么，本机测试就按什么跑，
+# 而 ``.env`` 是**当前环境**的部署配置、不入库：里面写了什么，测试就按什么跑，
 # 同一个 commit 在两台机器上给出不同结果。实际踩过——把 ``fund_flow_page`` 加进
 # 实时链之后，断言"有页面的标的走原页面路径"的那组测试整批失败，代码本身没变。
 #
@@ -52,7 +52,7 @@ from finmcp.datasource import realtime_ff as realtime_ff_module
 
 @pytest.fixture(autouse=True)
 def _code_default_provider_orders(monkeypatch):
-    """来源顺序按代码默认值，不让本机 ``.env`` 决定测试走哪条分支。
+    """来源顺序按代码默认值，不让部署用的 ``.env`` 决定测试走哪条分支。
 
     ``finmcp.config`` 导入期的 ``load_dotenv()`` 已经把 ``.env`` 灌进 ``os.environ``，
     所以清它的时机只能是每个测试之前。这里用 ``monkeypatch``：测试结束自动还原，

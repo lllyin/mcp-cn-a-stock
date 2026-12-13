@@ -651,8 +651,8 @@ async def _wait_for_today(page, refused: asyncio.Event) -> None:
 
     async def wait():
         try:
-            await page.wait_for_selector("text=今日主力净流入", timeout=10000)
-            await page.wait_for_function(WAIT_FOR_DATA_JS, timeout=12000)
+            await page.wait_for_selector("text=今日主力净流入", timeout=_FUND_FLOW_TODAY_SELECTOR_TIMEOUT_MS)
+            await page.wait_for_function(WAIT_FOR_DATA_JS, timeout=_FUND_FLOW_TODAY_DATA_TIMEOUT_MS)
         except Exception:
             pass
 
@@ -1001,9 +1001,9 @@ async def _load_once(page, symbol: str, url: str, *, reload: bool):
         history_at = time.perf_counter() - started
     try:
         if reload:
-            await page.reload(wait_until="domcontentloaded", timeout=25000)
+            await page.reload(wait_until="domcontentloaded", timeout=_FUND_FLOW_NAV_TIMEOUT_MS)
         else:
-            await page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            await page.goto(url, wait_until="domcontentloaded", timeout=_FUND_FLOW_NAV_TIMEOUT_MS)
         goto_elapsed = time.perf_counter() - started
         history_task = asyncio.create_task(wait_history())
         await _wait_for_today(page, today_refused)
@@ -1242,6 +1242,25 @@ async def _sleep_before_retry() -> float:
     delay = random.uniform(low, high) / 1000
     await asyncio.sleep(delay)
     return delay
+
+
+_FUND_FLOW_NAV_TIMEOUT_MS = 25000
+_FUND_FLOW_TODAY_SELECTOR_TIMEOUT_MS = 10000
+_FUND_FLOW_TODAY_DATA_TIMEOUT_MS = 12000
+
+
+def realtime_page_budget_seconds() -> float:
+    """允许冷启动、既有排队和各次页面加载的完整等待。"""
+    from ..config import BATCH_CONCURRENCY, FUND_FLOW_PAGE_QUEUE_WAIT_SECONDS
+
+    _, retry_high = FUND_FLOW_PAGE_RETRY_DELAY_MS
+    ready = max((_FUND_FLOW_TODAY_SELECTOR_TIMEOUT_MS + _FUND_FLOW_TODAY_DATA_TIMEOUT_MS) / 1000,
+                FUND_FLOW_PAGE_TABLE_WAIT_SECONDS)
+    load = _FUND_FLOW_NAV_TIMEOUT_MS / 1000 + ready + REFUSAL_GRACE_SECONDS
+    page = FUND_FLOW_PAGE_MAX_LOADS * load + max(0, FUND_FLOW_PAGE_MAX_LOADS - 1) * retry_high / 1000
+    # Playwright 冷启动；同批及已准入的 4 标的批次可能在浏览器槽位前排队。
+    waves = (4 * BATCH_CONCURRENCY + BROWSER_MAX_PAGES - 1) // BROWSER_MAX_PAGES
+    return 30.0 + FUND_FLOW_PAGE_QUEUE_WAIT_SECONDS + max(1, waves) * page
 
 
 async def _load_page_shared(

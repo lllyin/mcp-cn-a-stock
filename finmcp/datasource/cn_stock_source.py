@@ -9,7 +9,6 @@ import collections
 import functools
 import json
 import logging
-import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -324,7 +323,7 @@ def _execute_timed(
         logger.debug(
             "Data task %s request_id=%s tool=%s symbol=%s "
             "admission=%.3fs queue=%.3fs service=%.3fs",
-            func.__name__,
+            getattr(func, "__name__", type(func).__name__),
             request_id,
             tool,
             symbol,
@@ -402,7 +401,10 @@ def _fund_flow_satisfies(value, need) -> bool:
     frame = value.get("fund_flow")
     if frame is None or len(frame) == 0:
         return False
-    complete = value.get("complete", True) and "page_fallback" not in value.get("provider", "")
+    complete = value.get("complete", "page_fallback" not in value.get("provider", ""))
+    if value.get("provider") == "page_fallback_today" and need is not None:
+        # 合成的今日栏不证明已经取到历史。
+        need = replace(need, observed_history_rows=0)
     history = fund_flow_source.FundFlowHistory(frame=frame, complete=complete)
     return fund_flow_source.satisfies(history, need)
 
@@ -528,31 +530,6 @@ def _record_empty_probe(symbol: str, target_day, leg: str) -> None:
 _empty_probe_lock = threading.Lock()
 
 
-def _is_finite_flow_value(value) -> bool:
-    try:
-        return math.isfinite(float(value))
-    except (TypeError, ValueError, OverflowError):
-        return False
-
-
-def _gateway_flow_missing_required_data(value, need) -> bool:
-    """完整形状也可能缺目标日、历史行或表格字段，不能据此跳过后续源。"""
-    frame = value["fund_flow"]
-    history_rows = need.history_rows if need is not None else 0
-    if need is not None and need.pinned_date:
-        dates = frame["日期"].astype(str).str[:10]
-        if not (dates == need.pinned_date).any():
-            return True
-        frame = frame[dates <= need.pinned_date]
-    if need is not None and len(frame) < need.observed_history_rows:
-        return True
-    columns = fund_flow_source.FUND_FLOW_COLUMNS[1 if history_rows else 3:]
-    return any(
-        not _is_finite_flow_value(cell)
-        for row in frame.tail(history_rows or 1).reindex(columns=columns).itertuples(index=False, name=None)
-        for cell in row
-    )
-
 
 def _fund_flow_needs_more(value, need, kline_day) -> bool:
     """手上的资金流结果还要不要往链尾走（页面/网关）。两道后置闸门共用。
@@ -561,13 +538,7 @@ def _fund_flow_needs_more(value, need, kline_day) -> bool:
     （滞后的完整帧也是错的数据）。钉日期查询不查新旧——它的目标是钉住的那一天，
     由 satisfies 的精确命中判定管。
     """
-    uses_gateway = isinstance(value, dict) and "eastmoney_gateway" in (value.get("provider") or "").split("+")
-    coverage_need = need
-    if uses_gateway and need is not None and need.observed_history_rows:
-        coverage_need = replace(need, history_rows=need.observed_history_rows)
-    if not _fund_flow_satisfies(value, coverage_need):
-        return True
-    if uses_gateway and _gateway_flow_missing_required_data(value, need):
+    if not _fund_flow_satisfies(value, need):
         return True
     if need is not None and need.pinned_date:
         return False
@@ -577,111 +548,11 @@ def _fund_flow_needs_more(value, need, kline_day) -> bool:
 
 
 def _merge_fund_flow(current, new) -> Optional[Dict]:
-    """按日期并集合并两份资金流结果；同日只补空字段。
-
-    "行数多的赢"会把对齐的一行换成不对齐的一整份（盘后 delay 给当天 1 行、
-    页面给 120 行止于昨天，120 > 1 就把今天丢了）——所以改成并集：新源补上
-    旧源没有的日期。同一天的行按字段合并：配置顺序就是权威顺序：
-    已有非空值由先到的源保留，空字段由后到的源补齐。
-
-    每行记一行来路（``_src`` 列）：容差是它的属性——API 行是精确值，页面行经
-    两位小数渲染。合并前帧级 provider 碰巧等于行级来路，合并后就破了，一致性
-    检测按错容差会把真数据判成"被扰动"（实测一帧 86 条误报）。列跟帧进缓存，
-    records 序列化天然带它走。
-
-    ``complete`` 只在任一源明确为全量时置 True（网关/主源 = 全量历史）；否则不
-    带——delay 的"只有一行"标记在合并补上历史后就过时了，够不够由行数/钉日期/
-    日期对齐各自判，不靠默认值。
-    """
-    if not isinstance(new, dict) or _is_fetch_failure(new):
+    if _is_fetch_failure(new):
         return None
-    new_frame = new.get("fund_flow")
-    if new_frame is None or len(new_frame) == 0:
-        return None
-    if not isinstance(current, dict) or _is_fetch_failure(current):
-        return dict(new)
-    current_frame = current.get("fund_flow")
-    if current_frame is None or len(current_frame) == 0:
-        return dict(new)
-
-    import pandas as pd
-
-    current_frame = current_frame.copy()
-    new_frame = new_frame.copy()
-    current_src = current.get("provider") or "unknown"
-    new_src = new.get("provider") or "unknown"
-    if "_src" not in current_frame.columns:
-        current_frame["_src"] = current_src
-    if "_src" not in new_frame.columns:
-        new_frame["_src"] = new_src
-
-    # 所有标准列都应存在，但合并不能因旧缓存或新源少一列而丢弃整帧。
-    # 缺列按空值处理，后续源仍可补上。
-    for column in new_frame.columns:
-        if column not in current_frame.columns:
-            current_frame[column] = pd.NA
-
-    numeric_columns = set(fund_flow_source.FUND_FLOW_COLUMNS[1:])
-
-    def missing(value, column) -> bool:
-        if column in numeric_columns:
-            return not _is_finite_flow_value(value)
-        try:
-            result = pd.isna(value)
-            if result is pd.NA:
-                return True
-            return bool(result) if not hasattr(result, "__len__") else False
-        except (TypeError, ValueError):
-            return value is None
-
-    new_by_day = {}
-    for _, row in new_frame.iterrows():
-        new_by_day.setdefault(str(row["日期"])[:10], row)
-
-    changed = False
-    for index, row in current_frame.iterrows():
-        day = str(row["日期"])[:10]
-        incoming = new_by_day.get(day)
-        if incoming is None:
-            continue
-        row_changed = False
-        for column in new_frame.columns:
-            if column in {"日期", "_src"} or column not in current_frame.columns:
-                continue
-            if missing(current_frame.at[index, column], column) and not missing(incoming[column], column):
-                current_frame.at[index, column] = incoming[column]
-                changed = True
-                row_changed = True
-
-        # 一行可能由两个源共同构成，保留这个事实供容差选择和告警映射使用。
-        if row_changed and current_frame.at[index, "_src"] != incoming.get("_src", new_src):
-            current_frame.at[index, "_src"] = (
-                f"{current_frame.at[index, '_src']}+{incoming.get('_src', new_src)}"
-            )
-
-    have = {str(d)[:10] for d in current_frame["日期"]}
-    add = new_frame[[str(d)[:10] not in have for d in new_frame["日期"]]]
-    if len(add) > 0:
-        changed = True
-    combined = pd.concat([current_frame, add])
-    merged = (
-        combined
-        .assign(_k=[str(d)[:10] for d in combined["日期"]])
-        .sort_values("_k")
-        .drop(columns="_k")
-        .reset_index(drop=True)
-    )
-    complete_changed = current.get("complete") is not True and new.get("complete") is True
-    if not changed and not complete_changed:
-        return None
-
-    result = dict(current)
-    result["fund_flow"] = merged
-    result.pop("complete", None)
-    if current.get("complete") is True or new.get("complete") is True:
-        result["complete"] = True
-    result["provider"] = f'{current.get("provider", "?")}+{new.get("provider", "?")}'
-    return result
+    if _is_fetch_failure(current):
+        current = None
+    return fund_flow_source.merge_results(current, new)
 
 
 def _fund_flow_report_incomplete(value, need, supply) -> bool:
@@ -716,7 +587,12 @@ def _fund_flow_report_incomplete(value, need, supply) -> bool:
         history_rows=supply.want or need.history_rows,
         pinned_date=need.pinned_date,
     )
-    return not _fund_flow_satisfies(value, capped)
+    frame = value.get("fund_flow")
+    if frame is None or frame.empty:
+        return True
+    history = fund_flow_source.FundFlowHistory(frame, value.get("complete", True)
+                                              and "page_fallback" not in value.get("provider", ""))
+    return fund_flow_source.required_window(history, capped) is None
 
 
 def _truncate_fund_flow(value: Optional[Dict], keep: int) -> Optional[Dict]:
@@ -1625,6 +1501,12 @@ class CNStockDataSource(DataSource):
             if (fund_flow_need.pinned_date or
                     (flow_day is not None and kline_day is not None and flow_day >= kline_day)):
                 probe_day = None
+            history_needed = fund_flow_need.observed_history_rows or fund_flow_need.history_rows
+            if history_needed and (
+                _fund_flow_rows(value) < history_needed
+                or fund_flow_source.missing_required_data(value.get("fund_flow"), fund_flow_need)
+            ):
+                probe_day = None
             if leg is not None and probe_day is not None:
                 if leg not in prior_probes:
                     prior_probes[leg] = _empty_probe_fresh(canonical_symbol, probe_day, leg)
@@ -1942,9 +1824,7 @@ class CNStockDataSource(DataSource):
             # 空 dict 表示配置直接从后置阶段开始，尚未取数；保留已有的 None 语义。
             value, consumed = fetched.get("fund_flow", ({}, 0))
             tail = fund_flow_pre_order[consumed:] + fund_flow_post_order
-            if tail and fund_flow_need.history_rows and "eastmoney_gateway" in (
-                fund_flow_pre_order + fund_flow_post_order
-            ):
+            if tail and fund_flow_need.history_rows:
                 kline_frame = (fetched.get("kline") or {}).get("adjusted")
                 if kline_frame is not None and "日期" in kline_frame:
                     available = len(kline_frame)

@@ -34,8 +34,9 @@ from typing import Optional
 
 from ...config import MARKET_MAP_BUDGET_SECONDS
 from .. import platform as pf
-from ..fund_flow_source import FundFlowHistory
-from ..realtime_fund_flow_source import RealtimeFundFlow
+from ... import request_control
+from ..fund_flow_source import FundFlowHistory, inconsistent_amounts
+from ..realtime_fund_flow_source import MINUTE_STAGE_TIMEOUT_SECONDS, RealtimeFundFlow
 from ..market_map_source import MarketMap, MarketMapStock
 from ..sector_fund_flow import SectorFlow, SectorFundFlowBoard
 
@@ -109,7 +110,7 @@ _MINUTE_FUND_FLOW_URL = "https://push2.eastmoney.com" + _MINUTE_PATH
 _MINUTE_FUND_FLOW_FIELDS = "f51,f52,f53,f54,f55,f56"
 #: 一次分钟线请求的传输超时。链的预算按它和配置级数推导，见
 #: ``realtime_fund_flow_source.MINUTE_STAGE_TIMEOUT_SECONDS``。
-MINUTE_TIMEOUT_SECONDS = 15.0
+MINUTE_TIMEOUT_SECONDS = MINUTE_STAGE_TIMEOUT_SECONDS
 #: push2delay 的请求头。与 _PUSH2_HEADERS 用同一版 Chrome：旧版 UA 的请求会被
 #: push2his 分档成"扰动副本"或直接拒连（见 http_channel._AUTH_IDENTITY_HEADERS 的注释），
 #: 这里保持自洽的现代身份。
@@ -182,6 +183,15 @@ def _prefixed(code: str, market) -> str:
     return ("SH" if str(market) == "1" else "SZ") + code
 
 
+def _direct_minute_timeout():
+    request_control.check_cancelled()
+    budget = request_control.current_budget()
+    if budget is None:
+        return MINUTE_TIMEOUT_SECONDS
+    # 原生通道数字超时分别用于连接与读取；各取一半以免合计越界。
+    return request_control.capped_timeout(MINUTE_TIMEOUT_SECONDS, budget.remaining() / 2)
+
+
 def _minute_realtime_flow(source: str, fetch_minutes, request) -> Optional[RealtimeFundFlow]:
     """分钟线应答 → 当日累计五档。取不到、字段不齐、不是数都返 None，不编数。
 
@@ -189,7 +199,15 @@ def _minute_realtime_flow(source: str, fetch_minutes, request) -> Optional[Realt
     分开写就会有一天两边解析出不同结果。
     """
     payload = fetch_minutes(request.secid)
-    data = (payload or {}).get("data") or {}
+    if not isinstance(payload, dict) or payload.get("rc") != 0:
+        return None
+    data = payload.get("data")
+    market, code = request.secid.split(".", 1)
+    if not isinstance(data, dict) or str(data.get("code")) != code:
+        return None
+    # 部分应答不带 market；带了就必须与请求市场一致。
+    if "market" in data and str(data["market"]) != market:
+        return None
     klines = data.get("klines") or []
     if not klines:
         return None
@@ -199,6 +217,9 @@ def _minute_realtime_flow(source: str, fetch_minutes, request) -> Optional[Realt
     try:
         main, small, medium, large, xlarge = (float(x) for x in parts[1:6])
     except ValueError:
+        return None
+    if not request.is_index and inconsistent_amounts(main, xlarge, large, medium, small):
+        logger.warning("实时分钟线金额口径异常 source=%s secid=%s", source, request.secid)
         return None
     return RealtimeFundFlow(
         time=parts[0], main_net=main, xl_net=xlarge, l_net=large, m_net=medium, s_net=small,
@@ -245,7 +266,7 @@ class EastmoneyPlatform(pf.Platform):
                 "ut": "b2884a393a59ad64002292a3e90d46a5", "_": int(time.time() * 1000),
             },
             headers={"User-Agent": _UA},
-            timeout=MINUTE_TIMEOUT_SECONDS,
+            timeout=_direct_minute_timeout(),
         )
         return response.json()
 
@@ -493,7 +514,7 @@ class EastmoneyDelayPlatform(pf.Platform):
                 "ut": "b2884a393a59ad64002292a3e90d46a5", "_": int(time.time() * 1000),
             },
             headers={"User-Agent": _UA},
-            timeout=MINUTE_TIMEOUT_SECONDS,
+            timeout=_direct_minute_timeout(),
         )
         return response.json()
 

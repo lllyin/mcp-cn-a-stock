@@ -152,13 +152,28 @@ def test_a_failed_primary_falls_through_to_the_partial_backup(registry):
     assert result.provider == "b" and result.complete is False and len(result.frame) == 1
 
 
-def test_partial_results_keep_the_longer_one(registry):
+def test_partial_results_keep_the_union_and_only_contributing_sources(registry):
     pf.register(_Stub("a", ffs.FundFlowHistory(_frame(1), complete=False)))
     pf.register(_Stub("b", ffs.FundFlowHistory(_frame(3), complete=False)))
     pf.register(_Stub("c", ffs.FundFlowHistory(_frame(2), complete=False)))
     result = ffs.resolve(REQUEST, order=("a", "b", "c"))
     assert len(result.frame) == 3 and result.complete is False
-    assert result.provider == "a+b+c"   # 合成时记全，日志里看得出是拼的
+    assert result.provider == "a+b"   # c 没补任何日期或字段
+
+
+def test_sync_prefix_merges_complementary_cells_even_if_primary_claims_complete(registry):
+    primary = _frame(2)
+    backup = _frame(2)
+    missing = "小单净流入-净额"
+    primary.loc[1, missing] = float("nan")
+    backup.loc[1, missing] = 17.0
+    backup.loc[1, "主力净流入-净额"] = 99.0
+    pf.register(_Stub("a", ffs.FundFlowHistory(primary, complete=True)))
+    pf.register(_Stub("b", ffs.FundFlowHistory(backup, complete=False)))
+    result = ffs.resolve(REQUEST, order=("a", "b"), need=ffs.FundFlowNeed())
+    assert result.frame.iloc[-1][missing] == 17.0
+    assert result.frame.iloc[-1]["主力净流入-净额"] == 1.0
+    assert result.frame.iloc[-1]["_src"] == "a+b"
 
 
 def test_nothing_when_every_source_fails(registry):
@@ -568,11 +583,19 @@ class TestSatisfies:
     def test_nothing_satisfies_nothing(self):
         assert ffs.satisfies(None, ffs.FundFlowNeed()) is False
 
-    def test_complete_history_always_satisfies(self):
-        # 全量历史定局：有就有，没有就是谁都没有。哪怕钉了一个非交易日，
-        # 也不为"谁都没有"的日期再问下一个源（付费级更是纯亏）。
+    def test_complete_history_does_not_claim_a_missing_trading_day(self, monkeypatch):
+        from finmcp import market_session
+
+        monkeypatch.setattr(market_session, "_is_trading_day", lambda _: True)
         need = ffs.FundFlowNeed(history_rows=60, pinned_date="2026-06-23")
-        assert ffs.satisfies(_history(5, complete=True), need) is True
+        assert not ffs.satisfies(_history(5, complete=True), need)
+
+    def test_complete_history_does_not_retry_nontrading_day(self, monkeypatch):
+        from finmcp import market_session
+
+        monkeypatch.setattr(market_session, "_is_trading_day", lambda _: False)
+        need = ffs.FundFlowNeed(history_rows=60, pinned_date="2026-06-21")
+        assert ffs.satisfies(_history(5, complete=True), need)
 
     def test_brief_realtime_stops_at_a_partial_frame(self):
         """实时 brief 的需求是"有一行"：delay 的当日行就满足，不碰链尾付费级。"""

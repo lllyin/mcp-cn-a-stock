@@ -537,9 +537,9 @@ def test_new_build_cannot_read_old_disk_entry(tmp_path, monkeypatch):
     assert new_build.get(key) is None
 
 
-def test_index_without_fund_flow_page_is_cacheable():
-    """指数没有资金流页面是稳定事实，不是瞬时故障。"""
-    assert is_cacheable_report("# 基本数据\n- 暂无实时资金流向") is True
+@pytest.mark.parametrize("marker", ["暂无实时资金流向", "当日资金流只取到部分档", "当日资金流净占比不全"])
+def test_incomplete_realtime_fund_flow_is_not_cached(marker):
+    assert not is_cacheable_report(f"# 基本数据\n## 资金流向\n- {marker}")
 
 
 # --- 磁盘层 -------------------------------------------------------------

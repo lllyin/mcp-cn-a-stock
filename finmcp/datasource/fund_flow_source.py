@@ -175,15 +175,116 @@ def provider_endpoint(name: Optional[str]) -> str:
     return PROVIDER_ENDPOINTS.get(name or "", f"未知来源 {name or '-'}")
 
 
-def _longer(accumulated, value):
-    """合成规则：留行数多的那份。
+def merge_results(current, new) -> Optional[dict]:
+    """按日期并集合并两份资金流结果；同日只补空字段。
 
-    只在前一个源"给了但不完整"时才轮到后面的源，而后面的源（delay）只有一行；
-    它不该覆盖掉前面几行的历史。等长时保留先到的——先配置的优先级更高。
+    "行数多的赢"会把对齐的一行换成不对齐的一整份（盘后 delay 给当天 1 行、
+    页面给 120 行止于昨天，120 > 1 就把今天丢了）——所以改成并集：新源补上
+    旧源没有的日期。同一天的行按字段合并：配置顺序就是权威顺序：
+    已有非空值由先到的源保留，空字段由后到的源补齐。
+
+    每行记一行来路（``_src`` 列）：容差是它的属性——API 行是精确值，页面行经
+    两位小数渲染。合并前帧级 provider 碰巧等于行级来路，合并后就破了，一致性
+    检测按错容差会把真数据判成"被扰动"（实测一帧 86 条误报）。列跟帧进缓存，
+    records 序列化天然带它走。
+
+    ``complete`` 只在任一源明确为全量时置 True（网关/主源 = 全量历史）；否则不
+    带——delay 的"只有一行"标记在合并补上历史后就过时了，够不够由行数/钉日期/
+    日期对齐各自判，不靠默认值。
     """
-    if accumulated is None:
-        return value
-    return value if value.rows > accumulated.rows else accumulated
+    if not isinstance(new, dict):
+        return None
+    new_frame = new.get("fund_flow")
+    if new_frame is None or len(new_frame) == 0:
+        return None
+    if not isinstance(current, dict):
+        return dict(new)
+    current_frame = current.get("fund_flow")
+    if current_frame is None or len(current_frame) == 0:
+        return dict(new)
+
+    import pandas as pd
+
+    current_frame = current_frame.copy()
+    new_frame = new_frame.copy()
+    current_src = current.get("provider") or "unknown"
+    new_src = new.get("provider") or "unknown"
+    if "_src" not in current_frame.columns:
+        current_frame["_src"] = current_src
+    if "_src" not in new_frame.columns:
+        new_frame["_src"] = new_src
+
+    # 所有标准列都应存在，但合并不能因旧缓存或新源少一列而丢弃整帧。
+    # 缺列按空值处理，后续源仍可补上。
+    for column in new_frame.columns:
+        if column not in current_frame.columns:
+            current_frame[column] = pd.NA
+
+    numeric_columns = set(FUND_FLOW_COLUMNS[1:])
+
+    def missing(value, column) -> bool:
+        if column in numeric_columns:
+            return not _is_finite_flow_value(value)
+        try:
+            result = pd.isna(value)
+            if result is pd.NA:
+                return True
+            return bool(result) if not hasattr(result, "__len__") else False
+        except (TypeError, ValueError):
+            return value is None
+
+    new_by_day = {}
+    for _, row in new_frame.iterrows():
+        new_by_day.setdefault(str(row["日期"])[:10], row)
+
+    changed = False
+    for index, row in current_frame.iterrows():
+        day = str(row["日期"])[:10]
+        incoming = new_by_day.get(day)
+        if incoming is None:
+            continue
+        row_changed = False
+        for column in new_frame.columns:
+            if column in {"日期", "_src"} or column not in current_frame.columns:
+                continue
+            if missing(current_frame.at[index, column], column) and not missing(incoming[column], column):
+                current_frame.at[index, column] = incoming[column]
+                changed = True
+                row_changed = True
+
+        # 一行可能由两个源共同构成，保留这个事实供容差选择和告警映射使用。
+        if row_changed and current_frame.at[index, "_src"] != incoming.get("_src", new_src):
+            current_frame.at[index, "_src"] = (
+                f"{current_frame.at[index, '_src']}+{incoming.get('_src', new_src)}"
+            )
+
+    have = {str(d)[:10] for d in current_frame["日期"]}
+    add = new_frame[[str(d)[:10] not in have for d in new_frame["日期"]]]
+    if len(add) > 0:
+        changed = True
+    combined = pd.concat([current_frame, add])
+    merged = (
+        combined
+        .assign(_k=[str(d)[:10] for d in combined["日期"]])
+        .sort_values("_k")
+        .drop(columns="_k")
+        .reset_index(drop=True)
+    )
+    complete_changed = current.get("complete") is not True and new.get("complete") is True
+    if not changed and not complete_changed:
+        return None
+
+    result = dict(current)
+    result["fund_flow"] = merged
+    result.pop("complete", None)
+    if current.get("complete") is True or new.get("complete") is True:
+        result["complete"] = True
+    result["provider"] = f'{current.get("provider", "?")}+{new.get("provider", "?")}'
+    return result
+
+def inconsistent_amounts(main, xl, large, medium, small) -> bool:
+    return (abs(main - (xl + large)) > _AMOUNT_TOLERANCE
+            or abs(xl + large + medium + small) > _AMOUNT_TOLERANCE)
 
 
 def consistency_violations(frame, *, rendered: bool = False) -> list:
@@ -319,30 +420,63 @@ class FundFlowNeed:
     observed_history_rows: int = 0    # K 线确认至少应有的行数，汇合后才可得
 
 
-def satisfies(history: Optional[FundFlowHistory], need: FundFlowNeed) -> bool:
-    """这份历史帧满足本次查询的需求吗。
+def _is_finite_flow_value(value) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
-    全量历史（``complete``）有就有、没有就是谁都没有，定局，不再问下一个源——
-    钉了一个非交易日或早于上市日期的，任何源都给不出，为它付费是纯亏。
 
-    注意"定局"只管**有没有**这份历史，不管**新不新**：complete=True 的帧也可能
-    止于昨天（盘后到当日行落地之间，主源给的就是"止于昨天的一整份"）。新旧由
-    编排层在 gather 之后按数据日期（K 线最后一根）判，见 cn_stock_source
-    的 ``_fund_flow_needs_more``——别把那个校验挪进这里，这里拿不到 K 线。
+def missing_required_data(frame, need: Optional[FundFlowNeed]) -> bool:
+    if frame is None or len(frame) == 0:
+        return True
+    rows = need.history_rows if need is not None else 0
+    columns = FUND_FLOW_COLUMNS[1 if rows else 3:]
+    return any(
+        not _is_finite_flow_value(cell)
+        for row in frame.tail(rows or 1).reindex(columns=columns).itertuples(index=False, name=None)
+        for cell in row
+    )
 
-    部分帧看覆盖：钉日期要精确命中那天（不借最新一行），历史表要行数够。
-    """
+
+def required_window(history: FundFlowHistory, need: FundFlowNeed):
+    """Select eligible daily rows; None means the requested window is not covered."""
+    frame = history.frame
+    if history.rows == 0:
+        return None
+    if need.pinned_date:
+        if "日期" not in frame:
+            return None
+        dates = frame["日期"].astype(str).str[:10]
+        if not (dates == need.pinned_date).any():
+            try:
+                from .. import market_session
+
+                pinned = datetime.date.fromisoformat(need.pinned_date)
+            except ValueError:
+                return None
+            if history.complete and (
+                (not need.observed_history_rows and need.pinned_date < dates.min())
+                or not market_session._is_trading_day(pinned)
+            ):
+                return frame.iloc[:0]
+            return None
+        frame = frame[dates <= need.pinned_date]
+    if len(frame) < need.observed_history_rows:
+        return None
+    if not history.complete and len(frame) < need.history_rows:
+        return None
+    return frame
+
+
+def satisfies(history: Optional[FundFlowHistory], need: Optional[FundFlowNeed]) -> bool:
+    """Stop only when the eligible window contains the fields this query needs."""
     if history is None or history.rows == 0:
         return False
-    if history.complete:
-        return True
     if need is None:
-        return False
-    # 钉日期是必要条件：部分帧没命中那天就不满足。行数同样要够——full 渲染历史表，
-    # 钉今天时 delay 的当日单行虽命中日期但只有 1 行，历史表会缩成一行，不能算满足。
-    if need.pinned_date and not _has_date(history.frame, need.pinned_date):
-        return False
-    return history.rows >= need.history_rows
+        return history.complete and not missing_required_data(history.frame, None)
+    frame = required_window(history, need)
+    return frame is not None and (frame.empty or not missing_required_data(frame, need))
 
 
 @dataclass(frozen=True)
@@ -403,22 +537,6 @@ def date_to_ns(value) -> Optional[int]:
         return None
 
 
-def _has_date(frame, pinned: str) -> bool:
-    """帧里有没有这一天。日期列在不同来源里是 date 对象或字符串，统一按文本比。"""
-    columns = getattr(frame, "columns", None)
-    if columns is None or "日期" not in columns:
-        return False
-    try:
-        return bool((frame["日期"].astype(str) == pinned).any())
-    except Exception:  # noqa: BLE001 - 列内容异常就当没命中，让链继续走
-        return False
-
-
-def _enough(value: FundFlowHistory) -> bool:
-    """拿到完整历史就停，不再问下一个源。"""
-    return value.complete
-
-
 def resolve(
     request: FundFlowRequest,
     *,
@@ -426,24 +544,20 @@ def resolve(
     status: Optional[dict] = None,
     need: Optional[FundFlowNeed] = None,
 ) -> Optional[FundFlowResult]:
-    """按配置顺序问每个平台：第一个满足需求的赢；都不满足就留行数最多的。
-
-    ``need`` 为空时维持旧语义：拿到完整历史才停。传了 need 就按需求判定——
-    链尾的付费级（eastmoney_gateway）因此不会在需求已满足时被调用。
-    """
-    enough = _enough if need is None else lambda value: satisfies(value, need)
-    resolved = pf.resolve(
-        CAPABILITY,
-        request,
-        order=configured_order() if order is None else order,
-        merge=_longer,
-        enough=enough,
-        status=status,
-    )
-    if resolved is None:
+    """按配置逐级合并日期与互补字段，够用即停止。"""
+    order = configured_order() if order is None else order
+    value = None
+    for position, name in enumerate(order, start=1):
+        result = pf.resolve(CAPABILITY, request, order=(name,), status=status)
+        if result is not None:
+            history = result.value
+            incoming = {"fund_flow": history.frame, "complete": history.complete, "provider": name}
+            value = merge_results(value, incoming) or value
+            if satisfies(FundFlowHistory(value["fund_flow"], value.get("complete", False)), need):
+                return FundFlowResult(value["fund_flow"], value["provider"], value.get("complete", False), position)
+    if value is None:
         return None
-    history: FundFlowHistory = resolved.value
-    return FundFlowResult(history.frame, resolved.source, history.complete, resolved.positions_consumed)
+    return FundFlowResult(value["fund_flow"], value["provider"], value.get("complete", False), len(order))
 
 
 def registered() -> tuple:

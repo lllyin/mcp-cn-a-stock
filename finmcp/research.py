@@ -657,17 +657,41 @@ def print_api_fund_flow_if_today(
     data: Dict[str, ndarray],
     today: Optional[datetime.date] = None,
 ) -> bool:
-    """Print latest AkShare fund-flow fields if they are dated today."""
-    if not has_today_fund_flow_from_api(data, today):
-        return False
+    """Print latest AkShare fund-flow fields if they match the report date."""
+    return _print_api_today_rows(fp, _api_today_fund_flow_rows(data, today))
 
-    has_fund_flow = False
-    for field in FUND_FLOW_FIELDS:
-        val = build_fund_flow(field, data)
-        if val:
-            print(f"- {val}", file=fp)
-            has_fund_flow = True
-    return has_fund_flow
+
+def _api_today_fund_flow_rows(data, today=None) -> list[str]:
+    if not has_today_fund_flow_from_api(data, today):
+        return []
+    return [f"- {val}" for field in FUND_FLOW_FIELDS if (val := build_fund_flow(field, data))]
+
+
+def _print_api_today_rows(fp: TextIO, rows: list[str]) -> bool:
+    for row in rows:
+        print(row, file=fp)
+    if 0 < len(rows) < len(FUND_FLOW_FIELDS):
+        print("- 当日资金流只取到部分档（日表未返回其余档）", file=fp)
+    return bool(rows)
+
+
+async def _await_realtime_stage(awaitable, deadline):
+    """截止时间同时覆盖排队、同步 worker 以及页面等待。"""
+    try:
+        async with asyncio.timeout(max(0, deadline - time.monotonic())):
+            return await awaitable
+    except TimeoutError:
+        logger.info("实时资金流链预算用尽")
+        return None
+
+
+async def _realtime_worker(func, *args, deadline, **kwargs):
+    from functools import partial
+    from .datasource.cn_stock_source import _run_in_executor
+
+    return await _await_realtime_stage(
+        _run_in_executor(partial(func, **kwargs, deadline=deadline), *args), deadline
+    )
 
 
 async def print_provider_realtime_fund_flow(
@@ -688,7 +712,11 @@ async def print_provider_realtime_fund_flow(
         return False
     request = FundFlowRequest(code=pure_code, symbol=symbol, is_index=pure_code in ALL_INDICES)
     try:
-        flow = await asyncio.to_thread(realtime_fund_flow_source.resolve, request)
+        order = tuple(name for name in realtime_fund_flow_source.configured_order() if name != "fund_flow_page")
+        deadline = time.monotonic() + realtime_fund_flow_source.effective_budget_seconds(order)
+        if not order:
+            return False
+        flow = await _realtime_worker(realtime_fund_flow_source.resolve, request, day=data_date(data), deadline=deadline)
     except Exception:
         logger.warning("实时资金流 provider 取数异常 %s", symbol, exc_info=True)
         return False
@@ -704,12 +732,14 @@ def _print_realtime_flow_rows(
     """把一份 provider 资金流渲染成五行，净占比按当日成交额现算。"""
     pure_code = "".join(c for c in symbol if c.isdigit())
     amounts = data.get("AMOUNT")
-    amount = float(amounts[-1]) if amounts is not None and len(amounts) and amounts[-1] > 0 else None
+    amount = float(amounts[-1]) if amounts is not None and len(amounts) and np.isfinite(amounts[-1]) and amounts[-1] > 0 else None
     prefix = get_realtime_fund_flow_prefix(pure_code, data)
     print(f"- 标的名称: {data.get('NAME') or flow.name or symbol}", file=fp)
     for kind, net in flow.rows():
         ratio = f"{net / amount:.2%}" if amount else "--"
         print(f"- {prefix}{kind}净流入: {format_fund_flow_amount(net)}  {kind}净占比: {ratio}", file=fp)
+    if amount is None:
+        print("- 当日资金流净占比不全", file=fp)
 
 
 def _print_page_flow_rows(fp: TextIO, target_code: str, data: Dict[str, ndarray], res: dict) -> None:
@@ -763,8 +793,13 @@ async def _print_configured_realtime_chain(
     deadline = time.monotonic() + realtime_fund_flow_source.effective_budget_seconds(order)
 
     for name in order:
+        if time.monotonic() >= deadline:
+            break
+        if name in tried:
+            continue
+        tried.add(name)
         if name == "fund_flow_page":
-            page = await _realtime_page(target_code)
+            page = await _await_realtime_stage(_realtime_page(target_code), deadline)
             if page is None:
                 continue
             page_res = realtime_ff._page_to_realtime_dict(target_code, page)
@@ -779,12 +814,9 @@ async def _print_configured_realtime_chain(
             )
             continue
 
-        if name in tried:
-            continue
-        tried.add(name)
         try:
-            flow = await asyncio.to_thread(
-                realtime_fund_flow_source.resolve_stage, name, request, deadline=deadline
+            flow = await _realtime_worker(
+                realtime_fund_flow_source.resolve_stage, name, request, deadline=deadline, day=day
             )
         except Exception:
             logger.warning("实时资金流 %s 取数异常 symbol=%s", name, symbol, exc_info=True)
@@ -800,27 +832,30 @@ async def _print_configured_realtime_chain(
         _print_realtime_flow_rows(fp, symbol, data, flow)
         return True
 
-    if partial_page is not None:
-        # 页面给了一部分真值，分钟线又没补上：只印真有值的档，缺的档不写成 0
-        # （页面把占位符映射成 "0"，照搬就等于声称"净流入为零"）。这是显式 opt-in
-        # 路径，默认路径的逐字输出不受影响。
-        _print_partial_page_rows(fp, target_code, data, partial_page)
-        return True
-    return False
+    daily_rows = _api_today_fund_flow_rows(data)
+    page_rows = _partial_page_rows(target_code, data, partial_page) if partial_page is not None else []
+    # 使用一份快照，不把不同时间点的累计净额和占比拼到一起。
+    daily_score = (len(daily_rows), len(daily_rows))
+    page_score = (len(page_rows), sum(not row.endswith(": --") for row in page_rows))
+    if daily_rows and daily_score >= page_score:
+        return _print_api_today_rows(fp, daily_rows)
+    if not page_rows:
+        return False
+    print(f"- 标的名称: {_display_page_name(target_code, partial_page)}", file=fp)
+    for row in page_rows:
+        print(row, file=fp)
+    if page_score[0] < len(FUND_FLOW_FIELDS):
+        print("- 当日资金流只取到部分档（页面未返回其余净额）", file=fp)
+    elif page_score[1] < len(FUND_FLOW_FIELDS):
+        print("- 当日资金流净占比不全", file=fp)
+    return True
 
 
-def _print_partial_page_rows(
-    fp: TextIO, target_code: str, data: Dict[str, ndarray], page
-) -> None:
-    """只印页面今日栏里真有值的档，值和占比都用页面原样文本。
-
-    用 ``page.today_text``（占位符原样留着）而不是 ``_page_to_realtime_dict``：
-    后者把占位符落成 "0"，看不出"真零"和"没拿到"。原样文本也让数值与页面显示
-    逐字一致，不做二次舍入。
-    """
+def _partial_page_rows(target_code: str, data: Dict[str, ndarray], page) -> list[str]:
+    """只保留能打印真实净额的档，缺占比时保留 --。"""
     text = page.today_text or {}
-    print(f"- 标的名称: {_display_page_name(target_code, page)}", file=fp)
     prefix = get_realtime_fund_flow_prefix(target_code, data)
+    rows = []
     for kind, amount_field, ratio_field in (
         ("主力", "f62", "f184"),
         ("超大单", "f66", "f69"),
@@ -829,14 +864,10 @@ def _print_partial_page_rows(
         ("小单", "f84", "f87"),
     ):
         amount = _page_cell(text, amount_field)
-        if amount is None:
-            continue
-        ratio = _page_cell(text, ratio_field)
-        print(
-            f"- {prefix}{kind}净流入: {amount}"
-            f"  {kind}净占比: {'--' if ratio is None else ratio}",
-            file=fp,
-        )
+        if amount is not None:
+            ratio = _page_cell(text, ratio_field)
+            rows.append(f"- {prefix}{kind}净流入: {amount}  {kind}净占比: {ratio or '--'}")
+    return rows
 
 
 _PAGE_PLACEHOLDERS = {"", "-", "--", "—"}

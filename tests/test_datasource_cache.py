@@ -349,20 +349,21 @@ class TestPartialFundFlowOnlyBlocksTheToolThatRendersHistory:
     @classmethod
     def _verdict(cls, *, flow_rows: int, kline_rows, provider: str = "eastmoney",
                  complete=None, pinned=None, limit: Optional[int] = None,
-                 history_table: bool = True):
+                 history_table: bool = True, flow_last=None):
         """同一次请求，问两个层：报告印不印那句、缓存拦不拦。
 
         ``history_table=False`` 是 brief / medium 的形状：不画历史表，但钉日期时照样
         开着 ``fund_flow_page``，所以它也要过一遍这段判据。
         """
         import io
+        import datetime
 
         from finmcp import research
         from finmcp.datasource import fund_flow_source as ffs
         from finmcp.datasource.cn_stock_source import _fund_flow_report_incomplete
 
         limit = cls._LIMIT if limit is None else limit
-        flow_days = cls._ns_days(flow_rows, last=pinned or "2026-09-18")
+        flow_days = cls._ns_days(flow_rows, last=flow_last or pinned or "2026-09-18")
         data = {"_DS_FUND_FLOW": {"DATE": np.array(flow_days, dtype=np.int64)}}
         if kline_rows is not None:
             data["DATE"] = np.array(cls._ns_days(kline_rows, last=pinned or "2026-09-18"),
@@ -375,8 +376,8 @@ class TestPartialFundFlowOnlyBlocksTheToolThatRendersHistory:
             research.build_historical_fund_flow_data(fp, data, limit)
             printed = fp.getvalue()
 
-        value = {"fund_flow": pd.DataFrame({"日期": pd.to_datetime(flow_days, unit="ns")
-                                            .strftime("%Y-%m-%d")}),
+        value = {"fund_flow": pd.DataFrame({"日期": [datetime.datetime.fromtimestamp(day / 1e9).date()
+                                             for day in flow_days]}),
                  "is_market": False, "provider": provider}
         if complete is not None:
             value["complete"] = complete
@@ -475,7 +476,8 @@ class TestPartialFundFlowOnlyBlocksTheToolThatRendersHistory:
     def test_a_page_missing_the_pinned_date_is_not_cacheable(self):
         """钉的那一天不在帧里：行数照样凑得满，但那天根本没有——拦。"""
         note, blocked = self._verdict(flow_rows=120, kline_rows=486,
-                                      provider="page_fallback", pinned="2019-01-01")
+                                      provider="page_fallback", pinned="2019-01-01",
+                                      flow_last="2018-12-31")
         assert blocked is True and note is False
 
     def test_a_brief_never_pays_for_a_table_it_does_not_draw(self):

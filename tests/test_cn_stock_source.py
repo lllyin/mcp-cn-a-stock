@@ -2840,6 +2840,41 @@ async def test_history_need_ignores_unrelated_live_day_empty_probe(monkeypatch, 
     assert len(result["fund_flow"]) == (4 if pinned_query else 5)
 
 
+@pytest.mark.parametrize("provider", ["eastmoney", "page_fallback", "eastmoney_gateway"])
+def test_daily_target_with_missing_amount_needs_another_source(provider):
+    day = datetime.date(2026, 6, 16)
+    frame = _fund_flow_frame_of(2, day)
+    frame.loc[frame.index[-1], "小单净流入-净额"] = float("nan")
+    assert source_module._fund_flow_needs_more(
+        {"fund_flow": frame, "provider": provider, "complete": True},
+        source_module.fund_flow_source.FundFlowNeed(), day,
+    )
+
+
+def test_pinned_history_only_counts_rows_through_the_target_day():
+    day = datetime.date(2026, 6, 16)
+    source = source_module.fund_flow_source
+    history = source.FundFlowHistory(_fund_flow_frame_of(10, day + datetime.timedelta(days=9)), False)
+    assert not source.satisfies(history, source.FundFlowNeed(history_rows=4, pinned_date=day.isoformat()))
+
+
+@pytest.mark.asyncio
+async def test_empty_target_probe_does_not_suppress_available_history(monkeypatch):
+    ds = CNStockDataSource()
+    monkeypatch.setattr(source_module, "_fund_flow_empty_probes", source_module.collections.OrderedDict())
+    day = datetime.date(2026, 6, 16)
+    previous = day - datetime.timedelta(days=1)
+    source_module._record_empty_probe("SH600519", day, "gateway")
+    result = {"fund_flow": _fund_flow_frame_of(2, previous), "provider": "eastmoney_gateway"}
+    monkeypatch.setattr(ds, "_fetch_fund_flow_sync", lambda *args: result)
+    actual, _ = await ds._run_fund_flow_tail_inner(
+        "600519", "SH600519", FetchRequirements(),
+        source_module.fund_flow_source.FundFlowNeed(history_rows=4),
+        ("eastmoney_gateway",), day, {},
+    )
+    assert len(actual["fund_flow"]) == 2
+
+
 @pytest.mark.asyncio
 async def test_a_refused_page_is_not_recorded_and_the_next_request_retries(monkeypatch):
     """被拒 = 什么都没学到，不记空探测：下一个请求照常重试页面。"""

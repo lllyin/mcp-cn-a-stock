@@ -25,7 +25,18 @@ from finmcp.datasource.platforms.eastmoney import (
 LAST = "2026-09-07 10:16,278061749.0,-444315993.0,166193970.0,-525206307.0,803268056.0"
 PAYLOAD = {"rc": 0, "data": {"code": "000688", "name": "科创50", "klines": [
     "2026-09-07 09:31,95322128.0,-64627066.0,-31944784.0,-13920528.0,109242656.0", LAST]}}
+INDEX_PAYLOAD = {**PAYLOAD, "data": {**PAYLOAD["data"], "code": "000001"}}
 REQUEST = FundFlowRequest(code="000688", symbol="SH000688", is_index=True)
+
+
+@pytest.fixture(autouse=True)
+def fixed_market_clock(monkeypatch):
+    from finmcp import market_session
+
+    now = datetime.datetime(2026, 9, 7, 10, 16, 25, tzinfo=market_session.SHANGHAI_TZ)
+    monkeypatch.setattr(market_session, "now_shanghai", lambda value=None: now if value is None else value)
+    monkeypatch.setattr(market_session, "_is_trading_day", lambda day: day.weekday() < 5)
+    monkeypatch.setattr(market_session, "_previous_trading_day", lambda day: datetime.date(2026, 9, 4))
 
 
 def _serve(payload):
@@ -148,79 +159,134 @@ def test_an_unconfigured_gateway_yields_nothing(monkeypatch):
 # 实时链现在默认有三条分钟线级（delay → push2 → 网关），没有这个函数就是 3×15s。
 
 
-def test_chain_budget_is_the_worst_case_of_every_minute_stage(monkeypatch):
-    from finmcp.datasource import gateway
-
-    monkeypatch.setenv(
-        "REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_delay,eastmoney,eastmoney_gateway"
-    )
-    order = rt.configured_order()
-    assert order == ("eastmoney_delay", "eastmoney", "eastmoney_gateway")
-    # 直连两级按"单次超时 / 单飞等待"里较大的那个算满；网关那一级按它自己的
-    # leader 预算（三出口 × 认证 + 发送），不能用 15s 估。
-    direct = max(rt.MINUTE_STAGE_TIMEOUT_SECONDS, rt._CHAIN_WAIT_ALLOWANCE_SECONDS)
-    client = gateway.get_gateway_client()
-    gateway_stage = client.leader_budget(rt.minute_timeout())
-    assert rt.chain_budget_seconds(order) == 2 * direct + gateway_stage
-    # 粗校验：网关级必须真的被算进去，而不是被 15s 的上界盖住
-    assert rt.chain_budget_seconds(order) > 3 * direct
-
-
-def test_chain_budget_does_not_multiply_the_page():
-    """页面有自己那组预算，而且一次请求里所有标的共享一份，不能再按标的乘一遍。"""
-    order = ("fund_flow_page", "eastmoney_delay")
-    worst = max(rt.MINUTE_STAGE_TIMEOUT_SECONDS, rt._CHAIN_WAIT_ALLOWANCE_SECONDS)
-    assert rt.chain_budget_seconds(order) == worst
-
-
-def test_the_chain_budget_is_capped_by_the_configured_total(monkeypatch):
-    """各级最坏值之和是上界，不是截止时间：默认配置下它约 165s，一次 brief 就成分钟级。
-
-    真正的执行预算与配置的总预算取小；配 0 表示不限（退回结构上界，只用于排查）。
-    """
-    order = ("eastmoney_delay", "eastmoney", "eastmoney_gateway")
-    structural = rt.chain_budget_seconds(order)
-    assert structural > 100          # 网关级按它自己的 leader 预算算进去
-    assert rt.effective_budget_seconds(order) == 90.0
-    assert rt.effective_budget_seconds(order) < structural
-
-    monkeypatch.setattr(rt, "FUND_FLOW_REALTIME_BUDGET_SECONDS", 0.0)
-    assert rt.effective_budget_seconds(order) == structural
-
-
-def test_the_cap_does_not_apply_to_an_empty_chain():
-    """没有分钟线级就没有预算可言，别把 0 理解成"立刻超时"。"""
-    assert rt.effective_budget_seconds(("fund_flow_page",)) == 0.0
-
-
-def test_chain_budget_counts_a_repeated_platform_once():
-    """分钟线级在编排层按名字去重，所以链上的重复不放大预算。"""
-    worst = max(rt.MINUTE_STAGE_TIMEOUT_SECONDS, rt._CHAIN_WAIT_ALLOWANCE_SECONDS)
-    assert rt.chain_budget_seconds(("eastmoney_delay", "eastmoney_delay")) == worst
-    assert rt.chain_budget_seconds(("fund_flow_page",)) == 0.0
-
-
-def test_chain_budget_uses_the_gateway_worst_case_not_the_http_timeout(monkeypatch):
-    """网关那一级的最坏耗时是它自己的 leader 预算（三出口 × 认证+发送），不是 15s。
-
-    按 15s 算会把链尾低估一个量级：实测 3 出口 × (4.5s 认证 + 30s 发送) 约 105s。
-    """
-    from finmcp.datasource import gateway
-
-    client = gateway.get_gateway_client()
+def test_chain_budget_includes_cache_wait_page_and_gateway_following(monkeypatch):
+    from finmcp import cache, request_control
+    from finmcp.datasource import gateway, http_channel, realtime_ff
 
     class FakeClient:
         def leader_budget(self, timeout):
-            return 100.0
+            assert timeout == http_channel.EASTMONEY_FALLBACK_TIMEOUT_SECONDS
+            return 80.0
 
-        def wait_budget(self):
-            return 0.0
+    monkeypatch.setattr(gateway, "get_gateway_client", FakeClient)
+    monkeypatch.setattr(http_channel, "installed_mode", lambda: "direct")
+    direct = cache._INFLIGHT_WAIT_SECONDS + request_control.timeout_seconds(rt.MINUTE_STAGE_TIMEOUT_SECONDS)
+    order = ("eastmoney_delay", "eastmoney_delay", "eastmoney", "fund_flow_page", "eastmoney_gateway")
+    assert rt.chain_budget_seconds(order) == (
+        2 * direct + realtime_ff.realtime_page_budget_seconds() + cache._INFLIGHT_WAIT_SECONDS + 160.0
+    )
 
-    monkeypatch.setattr(gateway, "get_gateway_client", lambda: FakeClient())
-    worst_plain = max(rt.MINUTE_STAGE_TIMEOUT_SECONDS, rt._CHAIN_WAIT_ALLOWANCE_SECONDS)
-    order = ("eastmoney_delay", "eastmoney_gateway")
-    assert rt.chain_budget_seconds(order) == worst_plain + 100.0
-    assert client is not None  # 真实客户端存在只是为了让上面的替身有意义
+
+def test_unconfigured_gateway_does_not_inflate_deadline(monkeypatch):
+    from finmcp.datasource import gateway
+
+    monkeypatch.setattr(gateway, "get_gateway_client", lambda: None)
+    assert rt.chain_budget_seconds(("eastmoney_gateway",)) == 0.0
+
+
+def test_explicit_cap_can_shorten_but_zero_keeps_the_structural_deadline(monkeypatch):
+    order = ("fund_flow_page", "eastmoney_delay")
+    structural = rt.chain_budget_seconds(order)
+    monkeypatch.setattr(rt, "FUND_FLOW_REALTIME_BUDGET_SECONDS", 0.0)
+    assert rt.effective_budget_seconds(order) == structural
+    monkeypatch.setattr(rt, "FUND_FLOW_REALTIME_BUDGET_SECONDS", 90.0)
+    assert rt.effective_budget_seconds(order) == min(90.0, structural)
+    assert rt.effective_budget_seconds(()) == 0.0
+
+
+def test_cache_wait_does_not_restart_an_expired_stage(monkeypatch):
+    from finmcp import cache as cache_module
+
+    cache = cache_module.cache_for(rt.CACHE_NAMESPACE)
+    cache.enabled, cache.disk_enabled = True, False
+    key = cache_module.key_for(rt.CACHE_NAMESPACE, "1.000688:eastmoney_delay").digest()
+    assert cache.claim(key) is None
+    sends = []
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes",
+                        staticmethod(lambda secid: sends.append(secid) or PAYLOAD))
+    monkeypatch.setattr(cache_module, "_INFLIGHT_WAIT_SECONDS", 0.15)
+    try:
+        assert rt.resolve_stage("eastmoney_delay", REQUEST, deadline=time.monotonic() + 0.09) is None
+        assert not sends
+    finally:
+        cache.release(key)
+
+
+def test_direct_transport_gets_only_the_remaining_time(monkeypatch):
+    import requests
+
+    seen = []
+
+    class Response:
+        def json(self):
+            return PAYLOAD
+
+    def get(url, **kwargs):
+        seen.append(kwargs["timeout"])
+        return Response()
+
+    monkeypatch.setattr(requests, "get", get)
+    assert rt.resolve_stage("eastmoney_delay", REQUEST, deadline=time.monotonic() + 0.3)
+    from finmcp import request_control
+    assert 0 < request_control.timeout_seconds(seen[0]) <= 0.3
+
+
+@pytest.mark.asyncio
+async def test_page_wait_is_inside_the_realtime_deadline(monkeypatch, configured_realtime):
+    import asyncio
+    from finmcp.datasource import realtime_ff
+
+    cancelled = []
+
+    async def slow_page(*args, **kwargs):
+        try:
+            await asyncio.sleep(0.15)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    monkeypatch.setattr(realtime_ff, "fetch_page_shared", slow_page)
+    monkeypatch.setattr(rt, "FUND_FLOW_REALTIME_BUDGET_SECONDS", 0.08)
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", staticmethod(lambda _: pytest.fail("late send")))
+    fp = StringIO()
+    await research.build_trading_data(fp, "SH000001", configured_realtime)
+    assert cancelled == [True]
+    assert "盘中实时数据暂时不可用" in fp.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_report_signals_inflight_minute_worker(monkeypatch, configured_realtime):
+    import asyncio
+    import threading
+    from finmcp import request_control
+
+    entered, release, exited = (threading.Event() for _ in range(3))
+    cancelled = []
+
+    def get_minutes(secid):
+        entered.set()
+        try:
+            release.wait(2)
+            request_control.check_cancelled()
+        except request_control.RequestCancelled:
+            cancelled.append(True)
+            raise
+        finally:
+            exited.set()
+        return PAYLOAD
+
+    monkeypatch.setenv("REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_delay")
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", staticmethod(get_minutes))
+    task = asyncio.create_task(research.build_trading_data(StringIO(), "SH000688", _raw_data()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        assert await asyncio.to_thread(exited.wait, 2)
+    assert cancelled == [True]
 
 
 def test_a_stage_receives_the_remaining_budget(monkeypatch):
@@ -287,6 +353,9 @@ def test_the_degraded_push2_is_skipped_but_the_chain_continues(monkeypatch):
     assert asked == []
     # 单级跳过之后，整条链仍然到得了网关
     assert rt._fetch_within_budget(rt.configured_order(), REQUEST, None) is not None
+
+
+def test_blocking_stage_checks_the_worker_budget(monkeypatch):
     """截止时间必须真的截断阻塞调用，而不是只在进循环时看一眼。
 
     用一个不会自己结束的发送端：它按 ``requests`` 的语义尊重 timeout 时应该
@@ -553,7 +622,7 @@ async def test_opt_in_page_failure_reaches_direct_minutes(monkeypatch, configure
 
     def get_minutes(secid):
         attempted.append(secid)
-        return PAYLOAD
+        return INDEX_PAYLOAD
 
     async def legacy_page_failure(symbols, **_):
         return '{"000001": {"error": "no today panel"}}'
@@ -614,7 +683,7 @@ async def test_complete_page_with_real_zero_short_circuits(monkeypatch, configur
 @pytest.mark.asyncio
 async def test_page_placeholder_cannot_short_circuit_minutes(monkeypatch, configured_realtime):
     _install_page(monkeypatch, missing=("f84",))
-    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(PAYLOAD))
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(INDEX_PAYLOAD))
     fp = StringIO()
     await research.build_trading_data(fp, "SH000001", configured_realtime)
     assert "当日小单净流入: -4.44亿" in fp.getvalue()
@@ -625,11 +694,21 @@ async def test_page_placeholder_cannot_short_circuit_minutes(monkeypatch, config
                                   LAST.replace("278061749.0", "nan"), LAST.replace("10:16", "garbage")])
 async def test_unusable_minutes_do_not_replace_partial_page(monkeypatch, configured_realtime, row):
     _install_page(monkeypatch, missing=("f84", "f184"))
-    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve({"data": {"klines": [row]}}))
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve({**INDEX_PAYLOAD, "data": {**INDEX_PAYLOAD["data"], "klines": [row]}}))
     fp = StringIO()
     await research.build_trading_data(fp, "SH000001", configured_realtime)
     assert "当日主力净流入: 1.00亿  主力净占比: --" in fp.getvalue()
     assert "当日小单净流入" not in fp.getvalue()
+    assert "当日资金流只取到部分档" in fp.getvalue()
+
+
+def test_lunch_break_does_not_age_the_latest_morning_bar():
+    from dataclasses import replace
+    from finmcp.market_session import SHANGHAI_TZ
+
+    flow = replace(_flow(), time="2026-09-07 11:30")
+    now = datetime.datetime(2026, 9, 7, 13, 4, tzinfo=SHANGHAI_TZ)
+    assert rt.is_usable(flow, now.date(), now=now)
 
 
 @pytest.mark.asyncio
@@ -637,7 +716,7 @@ async def test_minute_first_configuration_does_not_prefetch_page(monkeypatch, co
     monkeypatch.setenv("REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_delay,fund_flow_page")
     attempted = []
     _install_page(monkeypatch, attempted=attempted)
-    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(PAYLOAD))
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(INDEX_PAYLOAD))
     assert research.start_realtime_fund_flow_prefetch("SH000001") is None
     fp = StringIO()
     await research.build_trading_data(fp, "SH000001", configured_realtime)
@@ -668,11 +747,58 @@ async def test_exhausted_realtime_chain_keeps_aligned_daily(monkeypatch, configu
     assert "当日主力净流入: 1.00亿  主力净占比: 1.00%" in fp.getvalue()
 
 
+def test_stock_minute_rejects_significant_amount_inconsistency(monkeypatch):
+    payload = {**PAYLOAD, "data": {**PAYLOAD["data"], "code": "600519", "market": 1}}
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve(payload))
+    request = FundFlowRequest(code="600519", symbol="SH600519")
+    assert EastmoneyDelayPlatform().fetch_realtime_fund_flow(request) is None
+
+
+@pytest.mark.parametrize("changes", [
+    {"rc": 1},
+    {"data": {**PAYLOAD["data"], "code": "600519"}},
+    {"data": {**PAYLOAD["data"], "market": 0}},
+])
+def test_minute_provider_rejects_mismatched_business_response(monkeypatch, changes):
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve({**PAYLOAD, **changes}))
+    assert EastmoneyDelayPlatform().fetch_realtime_fund_flow(REQUEST) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_row", [
+    LAST.replace("-07", "-04"), LAST.replace("10:16", "14:00"),
+    LAST.replace("278061749.0", "nan"),
+])
+async def test_no_page_tries_next_source_after_unusable_minutes(monkeypatch, configured_realtime, bad_row):
+    monkeypatch.setenv("REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_delay,eastmoney")
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes",
+                        _serve({**PAYLOAD, "data": {**PAYLOAD["data"], "klines": [bad_row]}}))
+    monkeypatch.setattr(EastmoneyPlatform, "_get_minutes",
+                        _serve({**PAYLOAD, "data": {**PAYLOAD["data"], "name": "科创50（有效）"}}))
+    fp = StringIO()
+    await research.build_trading_data(fp, "SH000688", {**_raw_data(), "NAME": ""})
+    assert "- 标的名称: 科创50（有效）" in fp.getvalue()
+    assert fp.getvalue().count("小单净流入:") == 1
+
+
+@pytest.mark.asyncio
+async def test_ratio_only_page_cannot_hide_aligned_daily_amounts(monkeypatch, configured_realtime):
+    _install_page(monkeypatch, missing=("f62", "f66", "f72", "f78", "f84"))
+    monkeypatch.setattr(EastmoneyDelayPlatform, "_get_minutes", _serve({"data": None}))
+    daily = {f"{tier}_{field}": np.array([value]) for tier in ("A", "XL", "L", "M", "S")
+             for field, value in (("A", 100000000.0), ("R", 0.01))}
+    configured_realtime.update(daily, _DS_FUND_FLOW={"DATE": configured_realtime["DATE"], **daily})
+    fp = StringIO()
+    await research.build_trading_data(fp, "SH000001", configured_realtime)
+    assert "当日主力净流入: 1.00亿  主力净占比: 1.00%" in fp.getvalue()
+    assert "当日小单净流入: 1.00亿" in fp.getvalue()
+
+
 # --- 默认路径必须逐字不变 ---------------------------------------------------------
 
 
 def test_the_harness_does_not_let_the_local_env_pick_the_realtime_order():
-    """本机 ``.env`` 不能决定测试走哪条分支。
+    """部署用的 ``.env`` 不能决定测试走哪条分支。
 
     ``finmcp.config`` 导入期会 ``load_dotenv()``，所以 ``.env`` 里写了什么，测试就
     按什么跑。实际踩过：把 ``fund_flow_page`` 加进实时链之后，断言"有页面的标的走
