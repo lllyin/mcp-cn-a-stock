@@ -9,7 +9,7 @@ wheels/
 # Virtual environments
 .venv
 .python-version
-
+.claude
 .env
 # uv.lock
 
@@ -35,3 +35,4 @@ libs
 
 # 等价性比对的抓取结果、报告缓存等运行期产物
 .runtime/
+docs/superpowers/
