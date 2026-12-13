@@ -31,12 +31,34 @@ os.environ.setdefault(
 # 默认值是导入期从这个变量读的。
 os.environ.setdefault("CACHE_ENABLED", "0")
 
+# 各取数能力的来源顺序回到代码默认值。``finmcp.config`` 导入时会 ``load_dotenv()``，
+# 而 ``.env`` 是**当前环境**的部署配置、不入库：里面写了什么，本机测试就按什么跑，
+# 同一个 commit 在两台机器上给出不同结果。实际踩过——把 ``fund_flow_page`` 加进
+# 实时链之后，断言"有页面的标的走原页面路径"的那组测试整批失败，代码本身没变。
+#
+# 在这里 pop 不够：``load_dotenv()`` 发生在 ``finmcp.config`` 被导入时，而本文件
+# 这时还没 import 它，早了整整一轮，值照样会被填回来。所以放在下面的 autouse
+# fixture 里——那时 ``finmcp`` 已经导入完，任何一次取数都看得见这个 pop。
+# 只清"顺序"这一类：它们决定测试走哪条分支。别清别的配置——``.env`` 里调过的
+# 超时、预算、并发上限是开发时有意设的，不该被测试悄悄抹掉。
+
 import numpy as np
 import pytest
 
 from finmcp import cache as cache_module
 from finmcp import research as research_module
 from finmcp.datasource import realtime_ff as realtime_ff_module
+
+
+@pytest.fixture(autouse=True)
+def _code_default_provider_orders(monkeypatch):
+    """来源顺序按代码默认值，不让本机 ``.env`` 决定测试走哪条分支。
+
+    ``finmcp.config`` 导入期的 ``load_dotenv()`` 已经把 ``.env`` 灌进 ``os.environ``，
+    所以清它的时机只能是每个测试之前。这里用 ``monkeypatch``：测试结束自动还原，
+    需要显式设置顺序的测试照常 ``setenv``。
+    """
+    monkeypatch.delenv("REALTIME_FUND_FLOW_PROVIDERS", raising=False)
 
 
 @pytest.fixture(autouse=True)

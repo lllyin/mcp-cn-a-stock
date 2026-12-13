@@ -7,6 +7,7 @@
 import asyncio
 import datetime
 import logging
+import time
 from dataclasses import dataclass
 from io import StringIO
 from typing import Dict, Optional, TextIO
@@ -21,6 +22,7 @@ from .datasource.base import FetchRequirements
 from .datasource import finance_source, trading_calendar
 from . import market_session, report_contract
 from .datasource.realtime_ff import get_fund_flow
+from .datasource import realtime_ff
 from .datasource import realtime_fund_flow_source
 from .datasource.fund_flow_source import FundFlowRequest
 from .datasource import fund_flow_source
@@ -676,6 +678,10 @@ async def print_provider_realtime_fund_flow(
     输出和页面路径同一种形状：一行标的名称、五行"当日X净流入 … X净占比"，下游解析同一套
     正则。接口不给净占比，用净流入除以当日成交额（``AMOUNT`` 最后一根，单位元）；成交额
     没有就写 ``--``，不编数。取不到返回 False，调用方照旧写"暂无实时资金流向"。
+
+    陈旧或不属于报告数据日的那一行不算数：分钟线在盘外是空的，而上游偶尔会返回
+    更早的一天或更早的一根（缓存软过期会把旧值端回来）。把 09:35 的数印在 10:16 的
+    报告里、或把昨天的累计印成"当日"，比少一行更糟。
     """
     pure_code = "".join(c for c in symbol if c.isdigit())
     if not pure_code:
@@ -688,7 +694,15 @@ async def print_provider_realtime_fund_flow(
         return False
     if flow is None:
         return False
+    _print_realtime_flow_rows(fp, symbol, data, flow)
+    return True
 
+
+def _print_realtime_flow_rows(
+    fp: TextIO, symbol: str, data: Dict[str, ndarray], flow
+) -> None:
+    """把一份 provider 资金流渲染成五行，净占比按当日成交额现算。"""
+    pure_code = "".join(c for c in symbol if c.isdigit())
     amounts = data.get("AMOUNT")
     amount = float(amounts[-1]) if amounts is not None and len(amounts) and amounts[-1] > 0 else None
     prefix = get_realtime_fund_flow_prefix(pure_code, data)
@@ -696,7 +710,157 @@ async def print_provider_realtime_fund_flow(
     for kind, net in flow.rows():
         ratio = f"{net / amount:.2%}" if amount else "--"
         print(f"- {prefix}{kind}净流入: {format_fund_flow_amount(net)}  {kind}净占比: {ratio}", file=fp)
-    return True
+
+
+def _print_page_flow_rows(fp: TextIO, target_code: str, data: Dict[str, ndarray], res: dict) -> None:
+    """页面今日栏的渲染，与改动前逐字一致。"""
+    print(f"- 标的名称: {res.get('标的名称', '')}", file=fp)
+    prefix = get_realtime_fund_flow_prefix(target_code, data)
+    field_configs = [
+        ("主力", "主力净流入", "主力净比(%)"),
+        ("超大单", "超大单净流入", "超大单净比(%)"),
+        ("大单", "大单净流入", "大单净比(%)"),
+        ("中单", "中单净流入", "中单净比(%)"),
+        ("小单", "小单净流入", "小单净比(%)"),
+    ]
+    for name, amt_key, ratio_key in field_configs:
+        if amt_key in res:
+            amount_str = res[amt_key]
+            ratio = res.get(ratio_key, 0.0) / 100.0  # 修正百分比倍数
+            print(f"- {prefix}{name}净流入: {amount_str}  {name}净占比: {ratio:.2%}", file=fp)
+
+
+async def _print_configured_realtime_chain(
+    fp: TextIO, symbol: str, data: Dict[str, ndarray], order: tuple
+) -> bool:
+    """按 ``REALTIME_FUND_FLOW_PROVIDERS`` 的顺序取盘中五档，任何一级满足就停。
+
+    只对**有页面**的标的生效；没有页面的标的仍由调用方走"日线当天行 → 分钟线"。
+    显式把 ``fund_flow_page`` 写进顺序才走这里，所以默认配置下报告逐字不变。
+
+    页面"满足"的判据是今日栏十项全部有值（``FundFlowPage.has_complete_today``），
+    真实的 0 也算值；页面缺项或失败才问分钟线。分钟线必须属于报告数据日且不落后
+    于当前应到的那一根，软过期拿回来的旧值因此不会冒充实时。
+
+    整条链最多一次页面加载（超出原有预算）+ 每分钟线平台一次 HTTP。同一个分钟线平台
+    在链上出现多次只问一次：重复配置在这里不会变成 N × 单次超时（日表链保留重复
+    是有意的——那里每一级有自己的预算和缓存，这里没有）。
+
+    分钟线这几级共用一个总预算，值由 ``chain_budget_seconds`` 按最大值推导：没有它
+    默认的三级就是 3 × 15s，调小单次超时只是换个系数（AGENTS §三）。预算用尽时
+    后面的级直接跳过，接着按"页面部分值 → 日表当天行 → 暂无"的顺序收尾。
+    """
+    target_code = get_realtime_fund_flow_target(symbol, data)
+    if target_code is None:
+        return False
+    pure_code = "".join(c for c in symbol if c.isdigit()) or target_code
+    request = FundFlowRequest(
+        code=pure_code, symbol=symbol, is_index=pure_code in ALL_INDICES
+    )
+    day = data_date(data)
+    partial_page = None
+    tried = set()
+    deadline = time.monotonic() + realtime_fund_flow_source.effective_budget_seconds(order)
+
+    for name in order:
+        if name == "fund_flow_page":
+            page = await _realtime_page(target_code)
+            if page is None:
+                continue
+            page_res = realtime_ff._page_to_realtime_dict(target_code, page)
+            if page.has_complete_today:
+                _print_page_flow_rows(fp, target_code, data, page_res)
+                return True
+            if page.has_today:
+                partial_page = page
+            logger.info(
+                "实时资金流页面今日栏不全，继续下一级 symbol=%s today=%s",
+                symbol, page.has_today,
+            )
+            continue
+
+        if name in tried:
+            continue
+        tried.add(name)
+        try:
+            flow = await asyncio.to_thread(
+                realtime_fund_flow_source.resolve_stage, name, request, deadline=deadline
+            )
+        except Exception:
+            logger.warning("实时资金流 %s 取数异常 symbol=%s", name, symbol, exc_info=True)
+            continue
+        if flow is None:
+            continue
+        if not realtime_fund_flow_source.is_usable(flow, day):
+            logger.info(
+                "实时分钟线不可用 symbol=%s source=%s observed=%s",
+                symbol, name, flow.time,
+            )
+            continue
+        _print_realtime_flow_rows(fp, symbol, data, flow)
+        return True
+
+    if partial_page is not None:
+        # 页面给了一部分真值，分钟线又没补上：只印真有值的档，缺的档不写成 0
+        # （页面把占位符映射成 "0"，照搬就等于声称"净流入为零"）。这是显式 opt-in
+        # 路径，默认路径的逐字输出不受影响。
+        _print_partial_page_rows(fp, target_code, data, partial_page)
+        return True
+    return False
+
+
+def _print_partial_page_rows(
+    fp: TextIO, target_code: str, data: Dict[str, ndarray], page
+) -> None:
+    """只印页面今日栏里真有值的档，值和占比都用页面原样文本。
+
+    用 ``page.today_text``（占位符原样留着）而不是 ``_page_to_realtime_dict``：
+    后者把占位符落成 "0"，看不出"真零"和"没拿到"。原样文本也让数值与页面显示
+    逐字一致，不做二次舍入。
+    """
+    text = page.today_text or {}
+    print(f"- 标的名称: {_display_page_name(target_code, page)}", file=fp)
+    prefix = get_realtime_fund_flow_prefix(target_code, data)
+    for kind, amount_field, ratio_field in (
+        ("主力", "f62", "f184"),
+        ("超大单", "f66", "f69"),
+        ("大单", "f72", "f75"),
+        ("中单", "f78", "f81"),
+        ("小单", "f84", "f87"),
+    ):
+        amount = _page_cell(text, amount_field)
+        if amount is None:
+            continue
+        ratio = _page_cell(text, ratio_field)
+        print(
+            f"- {prefix}{kind}净流入: {amount}"
+            f"  {kind}净占比: {'--' if ratio is None else ratio}",
+            file=fp,
+        )
+
+
+_PAGE_PLACEHOLDERS = {"", "-", "--", "—"}
+
+
+def _page_cell(text: dict, field_id: str):
+    """页面某个单元格的原样文本；占位符返回 None（"没有"不是"零"）。"""
+    raw = (text.get(field_id) or "").strip()
+    return None if raw in _PAGE_PLACEHOLDERS else raw
+
+
+def _display_page_name(target_code: str, page) -> str:
+    from .datasource.realtime_ff import get_fund_flow_display_name
+
+    return get_fund_flow_display_name(target_code, page.title_text)
+
+
+async def _realtime_page(target_code: str):
+    """取一份解析后的页面。预取和这里会落到同一次加载（页面级单飞）。"""
+    try:
+        return await realtime_ff.fetch_page_shared(target_code, require_today=True)
+    except Exception:
+        logger.info("实时资金流页面取数失败 target=%s", target_code, exc_info=True)
+        return None
 
 
 def has_realtime_fund_flow_values(res: dict) -> bool:
@@ -871,6 +1035,13 @@ def start_realtime_fund_flow_prefetch(
     target_code = resolve_realtime_fund_flow_target(symbol)
     if target_code is None:
         return None
+    order = realtime_fund_flow_source.configured_order()
+    if "fund_flow_page" in order and order[0] != "fund_flow_page":
+        # 显式把页面排在分钟线之后：前面那一级满足时页面根本不该加载。预取会在
+        # 基础行情那几秒里就拉起 Chromium，等于给每次请求都付一次浏览器的钱，
+        # 短路就落空了。页面第一或不在实时顺序里（默认路径由页面分支直接抓）
+        # 时照旧提前启动，与基础行情并行。
+        return None
     return RealtimeFundFlowPrefetch(
         target_code,
         asyncio.create_task(
@@ -995,12 +1166,19 @@ async def build_trading_data(
             # 调用无头浏览器抓取实时数据
             import json
             target_code = get_realtime_fund_flow_target(symbol, data)
+            order = realtime_fund_flow_source.configured_order()
             if target_code is None:
                 # 没有页面的标的：先看 API 日线有没有当天行（盘中没有），再问分钟线那层
                 # provider，都没有才写暂无。顺序不动是为了让有当天行时的输出逐字不变。
                 if not print_api_fund_flow_if_today(fp, data):
                     if not await print_provider_realtime_fund_flow(fp, symbol, data):
                         print("- 暂无实时资金流向", file=fp)
+            elif "fund_flow_page" in order:
+                # 显式把页面写进实时顺序才走这里。顺序由配置决定，某一级满足就停，
+                # 全部没给才退回日表当天行——与默认路径的兜底一致。
+                if not await _print_configured_realtime_chain(fp, symbol, data, order):
+                    if not print_api_fund_flow_if_today(fp, data):
+                        print("- 盘中实时数据暂时不可用", file=fp)
             else:
                 try:
                     if (
@@ -1024,22 +1202,7 @@ async def build_trading_data(
                          if not print_api_fund_flow_if_today(fp, data):
                              print("- 盘中实时数据暂时不可用", file=fp)
                     elif res:
-                         # [增加] 显式输出抓取到的标的名称，方便交叉验证
-                         print(f"- 标的名称: {res.get('标的名称', '')}", file=fp)
-                         prefix = get_realtime_fund_flow_prefix(target_code, data)
-                         # 按顺序对齐：主力, 超大单, 大单, 中单, 小单
-                         field_configs = [
-                             ("主力", "主力净流入", "主力净比(%)"),
-                             ("超大单", "超大单净流入", "超大单净比(%)"),
-                             ("大单", "大单净流入", "大单净比(%)"),
-                             ("中单", "中单净流入", "中单净比(%)"),
-                             ("小单", "小单净流入", "小单净比(%)"),
-                         ]
-                         for name, amt_key, ratio_key in field_configs:
-                             if amt_key in res:
-                                 amount_str = res[amt_key]
-                                 ratio = res.get(ratio_key, 0.0) / 100.0  # 修正百分比倍数
-                                 print(f"- {prefix}{name}净流入: {amount_str}  {name}净占比: {ratio:.2%}", file=fp)
+                         _print_page_flow_rows(fp, target_code, data, res)
                     else:
                          if not print_api_fund_flow_if_today(fp, data):
                              print("- 盘中实时数据暂时不可用", file=fp)

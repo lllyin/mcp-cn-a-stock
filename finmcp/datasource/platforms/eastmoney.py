@@ -100,8 +100,16 @@ _FUND_FLOW_FIELDS = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61,f62,f63,f64,f65
 _DELAY_FUND_FLOW_URL = "https://push2delay.eastmoney.com/api/qt/stock/fflow/daykline/get"
 #: 分钟线：每分钟一行，最后一行是当日累计。字段位置与日线前六位相同：时刻、主力、小单、
 #: 中单、大单、超大单；接口对 klt=1 不给净占比字段。zjlx 页面"今日"栏就是它填的。
-_DELAY_MINUTE_FUND_FLOW_URL = "https://push2delay.eastmoney.com/api/qt/stock/fflow/kline/get"
+_MINUTE_PATH = "/api/qt/stock/fflow/kline/get"
+_DELAY_MINUTE_FUND_FLOW_URL = "https://push2delay.eastmoney.com" + _MINUTE_PATH
+#: push2 主集群的同一份分钟线。2026-12-13 实测 push2delay 与 push2 对同一标的返回
+#: **整段逐字节相同**（240 行，上证/600519/399006/510300/000688 全对），最后一行也相同；
+#: push2his 的 klt=1 是空的（它只供日线）。所以两台主机可以互为第二源。
+_MINUTE_FUND_FLOW_URL = "https://push2.eastmoney.com" + _MINUTE_PATH
 _MINUTE_FUND_FLOW_FIELDS = "f51,f52,f53,f54,f55,f56"
+#: 一次分钟线请求的传输超时。链的预算按它和配置级数推导，见
+#: ``realtime_fund_flow_source.MINUTE_STAGE_TIMEOUT_SECONDS``。
+MINUTE_TIMEOUT_SECONDS = 15.0
 #: push2delay 的请求头。与 _PUSH2_HEADERS 用同一版 Chrome：旧版 UA 的请求会被
 #: push2his 分档成"扰动副本"或直接拒连（见 http_channel._AUTH_IDENTITY_HEADERS 的注释），
 #: 这里保持自洽的现代身份。
@@ -174,9 +182,35 @@ def _prefixed(code: str, market) -> str:
     return ("SH" if str(market) == "1" else "SZ") + code
 
 
+def _minute_realtime_flow(source: str, fetch_minutes, request) -> Optional[RealtimeFundFlow]:
+    """分钟线应答 → 当日累计五档。取不到、字段不齐、不是数都返 None，不编数。
+
+    两台主机（push2delay / push2）与网关三个平台共用这一段解析：列序只有一套，
+    分开写就会有一天两边解析出不同结果。
+    """
+    payload = fetch_minutes(request.secid)
+    data = (payload or {}).get("data") or {}
+    klines = data.get("klines") or []
+    if not klines:
+        return None
+    parts = str(klines[-1]).split(",")
+    if len(parts) < 6:
+        return None
+    try:
+        main, small, medium, large, xlarge = (float(x) for x in parts[1:6])
+    except ValueError:
+        return None
+    return RealtimeFundFlow(
+        time=parts[0], main_net=main, xl_net=xlarge, l_net=large, m_net=medium, s_net=small,
+        name=str(data.get("name") or ""), source=source,
+    )
+
+
 class EastmoneyPlatform(pf.Platform):
     name, label = "eastmoney", "东财"
-    capabilities = frozenset({"sector_fund_flow", "fund_flow", "market_map"})
+    capabilities = frozenset(
+        {"sector_fund_flow", "fund_flow", "realtime_fund_flow", "market_map"}
+    )
     market_map_url = "https://push2.eastmoney.com/api/qt/clist/get"
 
     def degraded(self) -> bool:
@@ -195,6 +229,28 @@ class EastmoneyPlatform(pf.Platform):
         if frame is None or frame.empty:
             return None
         return FundFlowHistory(frame=frame, complete=True)
+
+    @staticmethod
+    def _get_minutes(secid: str) -> dict:
+        """push2 主集群的分钟线一次请求。单拎出来是为了测试能不联网注入响应。"""
+        import time
+
+        import requests
+
+        response = requests.get(
+            _MINUTE_FUND_FLOW_URL,
+            params={
+                "lmt": "0", "klt": "1", "secid": secid,
+                "fields1": "f1,f2,f3,f7", "fields2": _MINUTE_FUND_FLOW_FIELDS,
+                "ut": "b2884a393a59ad64002292a3e90d46a5", "_": int(time.time() * 1000),
+            },
+            headers={"User-Agent": _UA},
+            timeout=MINUTE_TIMEOUT_SECONDS,
+        )
+        return response.json()
+
+    def fetch_realtime_fund_flow(self, request) -> Optional[RealtimeFundFlow]:
+        return _minute_realtime_flow(self.name, self._get_minutes, request)
 
 
     def fetch_market_map(self, request) -> Optional[MarketMap]:
@@ -437,28 +493,13 @@ class EastmoneyDelayPlatform(pf.Platform):
                 "ut": "b2884a393a59ad64002292a3e90d46a5", "_": int(time.time() * 1000),
             },
             headers={"User-Agent": _UA},
-            timeout=15,
+            timeout=MINUTE_TIMEOUT_SECONDS,
         )
         return response.json()
 
     def fetch_realtime_fund_flow(self, request) -> Optional[RealtimeFundFlow]:
         """分钟线最后一行 = 当日累计五档净流入。盘外分钟线是空的，返回 None 让调用方按暂无处理。"""
-        payload = self._get_minutes(request.secid)
-        data = (payload or {}).get("data") or {}
-        klines = data.get("klines") or []
-        if not klines:
-            return None
-        parts = str(klines[-1]).split(",")
-        if len(parts) < 6:
-            return None
-        try:
-            main, small, medium, large, xlarge = (float(x) for x in parts[1:6])
-        except ValueError:
-            return None
-        return RealtimeFundFlow(
-            time=parts[0], main_net=main, xl_net=xlarge, l_net=large, m_net=medium, s_net=small,
-            name=str(data.get("name") or ""), source=self.name,
-        )
+        return _minute_realtime_flow(self.name, self._get_minutes, request)
 
 
 class EastmoneyGatewayPlatform(pf.Platform):
@@ -471,7 +512,7 @@ class EastmoneyGatewayPlatform(pf.Platform):
     """
 
     name, label = "eastmoney_gateway", "东财(网关)"
-    capabilities = frozenset({"fund_flow"})
+    capabilities = frozenset({"fund_flow", "realtime_fund_flow"})
 
     def fetch_fund_flow(self, request) -> Optional[FundFlowHistory]:
         from .. import http_channel
@@ -492,6 +533,31 @@ class EastmoneyGatewayPlatform(pf.Platform):
         if not klines:
             return None
         return FundFlowHistory(frame=_fund_flow_frame(klines), complete=True)
+
+    def fetch_realtime_fund_flow(self, request) -> Optional[RealtimeFundFlow]:
+        """同一条分钟线接口，改走付费网关出口。
+
+        push2delay / push2 都拒绝当前出口时，网关是链尾最后一条路。``gateway``
+        端点校验表已登记 ``/api/qt/stock/fflow/kline/get``，空 klines 会被当作
+        出口已坏而不是"今天没有数据"。网关没配置时 ``gateway_request`` 直接返回
+        None，这一级只是空跑、不发请求。
+        """
+        from .. import http_channel
+
+        def fetch_minutes(secid: str) -> dict:
+            response = http_channel.gateway_request(
+                "GET", _MINUTE_FUND_FLOW_URL,
+                params={
+                    "lmt": "0", "klt": "1", "secid": secid,
+                    "fields1": "f1,f2,f3,f7", "fields2": _MINUTE_FUND_FLOW_FIELDS,
+                    "ut": "b2884a393a59ad64002292a3e90d46a5",
+                    "_": int(time.time() * 1000),
+                },
+                timeout=MINUTE_TIMEOUT_SECONDS,
+            )
+            return {} if response is None else (response.json() or {})
+
+        return _minute_realtime_flow(self.name, fetch_minutes, request)
 
 
 pf.register(EastmoneyPlatform())
