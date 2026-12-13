@@ -9,10 +9,11 @@ import collections
 import functools
 import json
 import logging
+import math
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
 
@@ -475,7 +476,7 @@ def _fund_flow_lags_kline(value, kline_day) -> bool:
 # 对齐门面对的两种失败要分开：被拒是间歇性的，下一次可能成功，所以页面不熔断
 # （f8f6b66）；而"目标日的行在上游根本不存在"在落地前是确定性的——页面/网关
 # 都应答了、帧里也确实没有那一天，再试多少次结果都一样。不记下来止损的话，
-# 每个请求都为对齐门付一次页面加载加一次网关积分，一整晚。
+# 每个请求都可能为对齐门重复加载页面或发送代理请求。
 #
 # 只记"学到了"：应答了、帧非空、但帧止于目标日之前。滑块/拒绝/超时都是什么
 # 都没学到，不记，下个请求照常重试。记录按腿分开——页面学不到网关的事（不同
@@ -527,6 +528,32 @@ def _record_empty_probe(symbol: str, target_day, leg: str) -> None:
 _empty_probe_lock = threading.Lock()
 
 
+def _is_finite_flow_value(value) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def _gateway_flow_missing_required_data(value, need) -> bool:
+    """完整形状也可能缺目标日、历史行或表格字段，不能据此跳过后续源。"""
+    frame = value["fund_flow"]
+    history_rows = need.history_rows if need is not None else 0
+    if need is not None and need.pinned_date:
+        dates = frame["日期"].astype(str).str[:10]
+        if not (dates == need.pinned_date).any():
+            return True
+        frame = frame[dates <= need.pinned_date]
+    if need is not None and len(frame) < need.observed_history_rows:
+        return True
+    columns = fund_flow_source.FUND_FLOW_COLUMNS[1 if history_rows else 3:]
+    return any(
+        not _is_finite_flow_value(cell)
+        for row in frame.tail(history_rows or 1).reindex(columns=columns).itertuples(index=False, name=None)
+        for cell in row
+    )
+
+
 def _fund_flow_needs_more(value, need, kline_day) -> bool:
     """手上的资金流结果还要不要往链尾走（页面/网关）。两道后置闸门共用。
 
@@ -534,7 +561,13 @@ def _fund_flow_needs_more(value, need, kline_day) -> bool:
     （滞后的完整帧也是错的数据）。钉日期查询不查新旧——它的目标是钉住的那一天，
     由 satisfies 的精确命中判定管。
     """
-    if not _fund_flow_satisfies(value, need):
+    uses_gateway = isinstance(value, dict) and "eastmoney_gateway" in (value.get("provider") or "").split("+")
+    coverage_need = need
+    if uses_gateway and need is not None and need.observed_history_rows:
+        coverage_need = replace(need, history_rows=need.observed_history_rows)
+    if not _fund_flow_satisfies(value, coverage_need):
+        return True
+    if uses_gateway and _gateway_flow_missing_required_data(value, need):
         return True
     if need is not None and need.pinned_date:
         return False
@@ -548,8 +581,8 @@ def _merge_fund_flow(current, new) -> Optional[Dict]:
 
     "行数多的赢"会把对齐的一行换成不对齐的一整份（盘后 delay 给当天 1 行、
     页面给 120 行止于昨天，120 > 1 就把今天丢了）——所以改成并集：新源补上
-    旧源没有的日期。同一天的行按字段合并：链顺序就是权威顺序（eastmoney >
-    delay > 页面 > 网关），已有非空值由先到的源保留，空字段由后到的源补齐。
+    旧源没有的日期。同一天的行按字段合并：配置顺序就是权威顺序：
+    已有非空值由先到的源保留，空字段由后到的源补齐。
 
     每行记一行来路（``_src`` 列）：容差是它的属性——API 行是精确值，页面行经
     两位小数渲染。合并前帧级 provider 碰巧等于行级来路，合并后就破了，一致性
@@ -588,7 +621,11 @@ def _merge_fund_flow(current, new) -> Optional[Dict]:
         if column not in current_frame.columns:
             current_frame[column] = pd.NA
 
-    def missing(value) -> bool:
+    numeric_columns = set(fund_flow_source.FUND_FLOW_COLUMNS[1:])
+
+    def missing(value, column) -> bool:
+        if column in numeric_columns:
+            return not _is_finite_flow_value(value)
         try:
             result = pd.isna(value)
             if result is pd.NA:
@@ -611,7 +648,7 @@ def _merge_fund_flow(current, new) -> Optional[Dict]:
         for column in new_frame.columns:
             if column in {"日期", "_src"} or column not in current_frame.columns:
                 continue
-            if missing(current_frame.at[index, column]) and not missing(incoming[column]):
+            if missing(current_frame.at[index, column], column) and not missing(incoming[column], column):
                 current_frame.at[index, column] = incoming[column]
                 changed = True
                 row_changed = True
@@ -1344,13 +1381,14 @@ class CNStockDataSource(DataSource):
             )
         # is_market 从不为 True：页面兜底和缓存编解码都按这个约定。
         return {"fund_flow": result.frame, "is_market": False,
-                "complete": result.complete, "provider": result.provider}
+                "complete": result.complete, "provider": result.provider,
+                "_positions_consumed": result.positions_consumed}
 
     def _fetch_fund_flow_cached(
         self, code: str, symbol: str, rows_needed: int,
         need: "fund_flow_source.FundFlowNeed | None" = None,
         order: Optional[tuple] = None,
-    ) -> Optional[Dict]:
+    ) -> tuple[Optional[Dict], int]:
         """带缓存的资金流取数。同步，仍然跑在线程池里。
 
         收编的理由是重复取数：``brief`` / ``medium`` / ``full`` 是三个不同的报告缓存键，
@@ -1367,11 +1405,24 @@ class CNStockDataSource(DataSource):
         不能让要得多的请求命中它，否则缓存让数据变少了（AGENTS §一）。不满足就当未命中
         照常打上游——和没有缓存时的行为逐字一致。
         """
-        return _fund_flow_from_cache(
-            symbol,
-            rows_needed,
-            lambda: self._fetch_fund_flow_sync(code, symbol, need, order),
-        )
+        if order == ():
+            ns = cache.FUND_FLOW_NAMESPACE.name
+            cached = cache.cache_for(ns).get(cache.key_for(ns, symbol.upper()))
+            return (cached if _fund_flow_rows(cached) >= max(1, rows_needed) else {}), 0
+
+        # 取数进度只属于本次加载，不能写入跨请求缓存。
+        consumed = 0
+
+        def load():
+            nonlocal consumed
+            value = self._fetch_fund_flow_sync(code, symbol, need, order)
+            consumed = len(order or ())
+            if value is not None and "_positions_consumed" in value:
+                value = dict(value)
+                consumed = value.pop("_positions_consumed")
+            return value
+
+        return _fund_flow_from_cache(symbol, rows_needed, load), consumed
 
     def _build_fund_flow_history(self, df, symbol: str, is_market: bool) -> Optional[Dict[str, np.ndarray]]:
         """Convert AkShare fund-flow rows to the internal report dataset."""
@@ -1449,10 +1500,7 @@ class CNStockDataSource(DataSource):
             logger.debug("资金流向页面兜底跳过 %s: 该标的没有资金流向页面", symbol)
             return None
 
-        # 这一层 deliberately 没有熔断器：它是付费网关之前的最后一级免费途径。
-        # 熔断它省的是一次可能徒劳的页面加载（秒级），代价是请求直接落到网关
-        # （积分）——页面还有三成逐次成功率，而跳过它的成功率是零。页面也没
-        # 拿到才轮到网关，见 FUND_FLOW_PROVIDERS 的链尾。
+        # 不熔断：一次被拒不代表下一次也失败。与网关的先后由配置决定。
         request_id, _, _ = log_context()
         wait_budget = _fund_flow_page_wait_budget(request_id)
         slots = _get_fund_flow_page_slots()
@@ -1551,48 +1599,53 @@ class CNStockDataSource(DataSource):
         self, code, canonical_symbol, requirements, fund_flow_need,
         fund_flow_post_order, kline_day, current,
     ):
-        """页面/网关两条腿的本体（单飞包住它）。输入手上的资金流结果，
-        返回（兜底/合并后的最终结果, paid 状态）：0=没到网关 / 1=真付 / skipped=被止损 /
-        gated=到了网关这一级但被网关挡下、一个请求都没发。"""
+        """按配置位置补齐资金流；实际发送优先于 gated、skipped 和未尝试。"""
         value = current
+        sent = gated = skipped = False
+        # 本次发现目标日缺失，供下次请求止损；不能取消本次显式配置的后续位置。
+        prior_probes = {}
+        if (not fund_flow_need.pinned_date and _fund_flow_date_gate_armed(kline_day)
+                and _fund_flow_lags_kline(value, kline_day)):
+            logger.info(
+                "资金流止于 %s，落后于数据日期 %s，往链尾补 symbol=%s",
+                _fund_flow_last_date(value), kline_day, canonical_symbol,
+            )
 
-        if (
-            requirements.fund_flow_page
-            and _fund_flow_needs_more(value, fund_flow_need, kline_day)
-        ):
-            if _fund_flow_satisfies(value, fund_flow_need):
-                # satisfies 过了还走到这里，就是日期对齐门拦的——把两个日期打出来，
-                # 事后分析"为什么往链尾走"靠这行区分"主源失败"和"帧滞后"。
-                logger.info(
-                    "资金流止于 %s，落后于数据日期 %s，往链尾补 symbol=%s",
-                    _fund_flow_last_date(value), kline_day,
-                    canonical_symbol,
-                )
-            # 页面兜底挂在 gather 之后：只有主源真的失败、或只拿到 delay 那一行时才付
-            # 这一次页面加载，正常情况下这条路一次都不会走。必须在下面统计
-            # fetch_failures 之前替换，否则兜底成功了报告依然被判定为不完整而整体不进缓存。
-            # requirements.fund_flow_page 由配置链推导（mcp_app）：链里配了
-            # fund_flow_page 时所有模式都走这里，没配才跳过。
-            learned_at = _empty_probe_fresh(canonical_symbol, kline_day, "page")
-            if learned_at is not None:
-                # 已经探明目标日的行在上游不存在：不再为它重复付页面加载。
-                # 行一落地，免费同步链自然对齐，这条记录随 TTL 一起作废。
-                logger.info(
-                    "对齐门空探测跳过页面 %s：%s 的行已探明不存在（%d 分钟前，TTL %ds）",
-                    canonical_symbol, kline_day,
-                    int((time.monotonic() - learned_at) / 60),
-                    FUND_FLOW_EMPTY_PROBE_SECONDS,
-                )
-            else:
-                page_result = await self._fetch_fund_flow_from_page(
+        for position, provider in enumerate(fund_flow_post_order, start=1):
+            if not _fund_flow_needs_more(value, fund_flow_need, kline_day):
+                break
+            is_page = provider == "fund_flow_page"
+            is_gateway = provider == "eastmoney_gateway"
+            if is_page and not (requirements.fund_flow_page and FUND_FLOW_PAGE_ENABLED):
+                continue
+            leg = "page" if is_page else "gateway" if is_gateway else None
+            # 空探测只说明目标日还没有落地，不说明历史或这一行的缺档不能补。
+            flow_day = _fund_flow_last_date(value)
+            probe_day = kline_day
+            if (fund_flow_need.pinned_date or
+                    (flow_day is not None and kline_day is not None and flow_day >= kline_day)):
+                probe_day = None
+            if leg is not None and probe_day is not None:
+                if leg not in prior_probes:
+                    prior_probes[leg] = _empty_probe_fresh(canonical_symbol, probe_day, leg)
+                learned_at = prior_probes[leg]
+                if learned_at is not None:
+                    skipped |= is_gateway
+                    logger.info(
+                        "对齐门空探测跳过%s %s：%s 的行已探明不存在（%d 分钟前，TTL %ds）",
+                        "页面" if is_page else "网关", canonical_symbol, kline_day,
+                        int((time.monotonic() - learned_at) / 60),
+                        FUND_FLOW_EMPTY_PROBE_SECONDS,
+                    )
+                    continue
+
+            if is_page:
+                result = await self._fetch_fund_flow_from_page(
                     canonical_symbol,
                     need_history=bool(fund_flow_need.history_rows or fund_flow_need.pinned_date),
                     # 数据日期与页面今日栏对应的交易日一致时才合成。盘前和非交易日
                     # 按上一交易日匹配，开盘后按当日匹配；钉日期仍由历史表精确命中。
-                    # full 也给：1 行补不满几十行的历史需求，网关照样往下走，省不到积分；
-                    # 但网关也失败时（出口冷却、认证不可用），报告里的当日五档就靠它——
-                    # 实测一轮验证里 5 个 full 标的因此连当日资金流一起丢掉。网关成功时
-                    # 并集合并，同一天的行留链序靠前的页面行，可见值一致（都按亿/万两位渲染）。
+                    # full 也给：这一行不能代替历史，却可在其他源失败时补足当日五档。
                     today_date=(
                         kline_day
                         if (
@@ -1603,68 +1656,44 @@ class CNStockDataSource(DataSource):
                         else None
                     ),
                 )
-                merged = _merge_fund_flow(value, page_result)
-                if merged is not None:
-                    # 并集合并而不是"行数多的赢"：页面给 120 行止于昨天、delay 给当天
-                    # 1 行时，替换会把对齐的那行换成不对齐的一整份；并集两边都留住。
-                    value = merged
-                    # 写回缓存：兜底不走 get_or_load（它挂在 gather 之后，包进去会改
-                    # 触发时机），不显式写回的话下一次同标的又是一次 6.4 秒的页面加载。
-                    store_fund_flow(canonical_symbol, merged)
-                if page_result is not None and _fund_flow_lags_kline(
-                        value, kline_day):
-                    # 页面尽力了（加载成功、帧非空）却还是止于目标日之前——
-                    # 这就是"行此刻不存在"，记下来，别再为它重复加载。
-                    _record_empty_probe(canonical_symbol, kline_day, "page")
-
-        paid = "0"
-        if (
-            fund_flow_post_order
-            and _fund_flow_needs_more(value, fund_flow_need, kline_day)
-        ):
-            learned_at = _empty_probe_fresh(canonical_symbol, kline_day, "gateway")
-            if learned_at is not None:
-                paid = "skipped"
-                logger.info(
-                    "对齐门空探测跳过网关 %s：%s 的行已探明不存在（%d 分钟前，TTL %ds）",
-                    canonical_symbol, kline_day,
-                    int((time.monotonic() - learned_at) / 60),
-                    FUND_FLOW_EMPTY_PROBE_SECONDS,
+            elif is_gateway:
+                result, sends = await _run_in_executor(
+                    _counting_gateway_sends(self._fetch_fund_flow_sync),
+                    code, canonical_symbol, fund_flow_need, (provider,),
+                )
+                sent |= bool(sends)
+                gated |= not sends
+                logger.debug(
+                    "资金流网关阶段 symbol=%s tail_position=%d sends=%d",
+                    canonical_symbol, position, sends,
                 )
             else:
-                post_result, sends = await _run_in_executor(
-                    _counting_gateway_sends(self._fetch_fund_flow_sync),
-                    code,
-                    canonical_symbol,
-                    fund_flow_need,
-                    fund_flow_post_order,
+                result = await _run_in_executor(
+                    self._fetch_fund_flow_sync,
+                    code, canonical_symbol, fund_flow_need, (provider,),
                 )
-                # 真发出去才记 1。走到这一级却被网关挡下（并发闸等不到 leader、冷却中、
-                # 认证不可用）时一个请求都没发，记成 1 会把积分账算多。
-                paid = "1" if sends else "gated"
-                merged = _merge_fund_flow(value, post_result)
-                if merged is not None:
-                    value = merged
-                    store_fund_flow(canonical_symbol, merged)
-                if (
-                    post_result is not None
-                    and not _is_fetch_failure(post_result)
-                    and _fund_flow_lags_kline(value, kline_day)
-                ):
-                    # 网关应答了但帧里仍没有目标日——上游确实没有这一行。
-                    _record_empty_probe(canonical_symbol, kline_day, "gateway")
-        return value, paid
 
+            if result is not None and "_positions_consumed" in result:
+                result = dict(result)
+                result.pop("_positions_consumed")
+            merged = _merge_fund_flow(value, result)
+            if merged is not None:
+                value = merged
+                store_fund_flow(canonical_symbol, value)
+            if (leg is not None and _fund_flow_lags_kline(result, probe_day)
+                    and _fund_flow_lags_kline(value, probe_day)):
+                _record_empty_probe(canonical_symbol, probe_day, leg)
+
+        return value, "1" if sent else "gated" if gated else "skipped" if skipped else "0"
 
     async def _fetch_fund_flow_tail(
         self, code, canonical_symbol, requirements, fund_flow_need,
         fund_flow_post_order, kline_day, current,
     ):
-        """gather 之后的页面/网关两条腿，按标的单飞：同标的并发只跑一份。
+        """gather 之后的有序回退，按标的单飞：同标的并发只跑一份。
 
-        证据：SH600519 在 468ms 内被两个请求各付一次网关（服务器 22:43）。
-        后到的按请求级预算等待，拿到且满足自己的需求就复用（paid=waited 记账），
-        不付第二份；等待超时或复用不了（需求不同，比如等的人是 full）就自己再跑。
+        后到的按请求级预算等待，拿到且满足自己的需求就复用（paid=waited），
+        不再请求上游；等待超时或复用不了（比如等的人还需要历史）就自己再跑。
         """
         registry = _get_fund_flow_tail_inflight()
         flight = registry.get(canonical_symbol)
@@ -1878,24 +1907,16 @@ class CNStockDataSource(DataSource):
                 ),
                 pinned_date=requirements.fund_flow_pinned_date,
             )
-            # 页面走浏览器、进不了线程池，配置顺序在它处切开：同步链只跑页面
-            # 之前的段，之后的段（链尾付费网关）留给 gather 之后按序执行。
-            fund_flow_pre_order, fund_flow_post_order = fund_flow_source.split_order(
+            fund_flow_pre_order, fund_flow_post_order = fund_flow_source.execution_order(
                 fund_flow_source.configured_order()
             )
-            task_specs.append(
-                (
-                    "fund_flow",
-                    _run_in_executor(
-                        self._fetch_fund_flow_cached,
-                        code,
-                        canonical_symbol,
-                        requirements.fund_flow_rows,
-                        fund_flow_need,
-                        fund_flow_pre_order,
-                    ),
-                )
-            )
+            task_specs.append((
+                "fund_flow",
+                _run_in_executor(
+                    self._fetch_fund_flow_cached, code, canonical_symbol,
+                    requirements.fund_flow_rows, fund_flow_need, fund_flow_pre_order,
+                ),
+            ))
         if requirements.realtime:
             task_specs.append(
                 (
@@ -1917,28 +1938,39 @@ class CNStockDataSource(DataSource):
         kline_day = _kline_last_date(fetched.get("kline"))
 
         paid = "0"
-        if (
-            requirements.fund_flow
-            and (requirements.fund_flow_page or fund_flow_post_order)
-            and _fund_flow_needs_more(fetched.get("fund_flow"), fund_flow_need, kline_day)
-        ):
-            fetched["fund_flow"], paid, _tail_role = await self._fetch_fund_flow_tail(
-                code, canonical_symbol, requirements, fund_flow_need,
-                fund_flow_post_order, kline_day, fetched["fund_flow"],
-            )
-
         if requirements.fund_flow:
+            # 空 dict 表示配置直接从后置阶段开始，尚未取数；保留已有的 None 语义。
+            value, consumed = fetched.get("fund_flow", ({}, 0))
+            tail = fund_flow_pre_order[consumed:] + fund_flow_post_order
+            if tail and fund_flow_need.history_rows and "eastmoney_gateway" in (
+                fund_flow_pre_order + fund_flow_post_order
+            ):
+                kline_frame = (fetched.get("kline") or {}).get("adjusted")
+                if kline_frame is not None and "日期" in kline_frame:
+                    available = len(kline_frame)
+                    if fund_flow_need.pinned_date:
+                        dates = kline_frame["日期"].astype(str).str[:10]
+                        available = int((dates <= fund_flow_need.pinned_date).sum())
+                    fund_flow_need = replace(
+                        fund_flow_need, observed_history_rows=min(fund_flow_need.history_rows, available),
+                    )
+            if tail and _fund_flow_needs_more(value, fund_flow_need, kline_day):
+                value, paid, _tail_role = await self._fetch_fund_flow_tail(
+                    code, canonical_symbol, requirements, fund_flow_need, tail, kline_day, value,
+                )
+            if isinstance(value, dict) and not value:
+                value = _fetch_failure("fund_flow")
+            fetched["fund_flow"] = value
+
             # 每次资金流查询的最终落点：哪个源给的、多少行、是否全量、止于哪天。
-            # "网关补齐率"和"恢复后是否停止付费"都靠这行算；last_date 对 data_date
+            # "网关补齐率"和"恢复后是否停止发送"都靠这行算；last_date 对 data_date
             # 是"资金流滞后"这个可观测量的唯一出处。
             #
             # paid：0＝后置闸门没开（主源已满足需求），skipped＝被空探测止损拦住，
             # gated＝走到网关这一级但被网关挡下（并发闸等不到 leader、冷却、认证不可用）、
             # 一个请求都没发，waited＝同标的单飞复用了别人的结果，
-            # 1＝**这次请求发出了网关调用**。1 计的是"发没发"，不是"扣没扣分"：
-            # 上游在传输层拒掉（RemoteDisconnected）也记 1，而那一次未必真结算。
-            # 所以它给出的是积分消耗的**上界**——用它比较两个版本谁更省时成立（口径
-            # 相同），把它当账本对数就不成立。空探测省下的积分同样按"少发一次调用"计。
+            # 1＝本次至少发出一次代理请求，含失败的发送，不是发送次数或扣分数。
+            # 新凭据签发才扣分；复用旧凭据仍可发送，签发后也可能尚未发送就被取消。
             final = fetched.get("fund_flow")
             final_failed = final is None or _is_fetch_failure(final)
             request_id, _, _ = log_context()

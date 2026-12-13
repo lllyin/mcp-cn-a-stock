@@ -114,6 +114,7 @@ class Resolved:
     value: object
     platform: str
     merged_from: tuple = ()
+    positions_consumed: int = 0
 
     @property
     def source(self) -> str:
@@ -226,7 +227,7 @@ def resolve(
     accumulated = None
     merged_from: list = []
 
-    for name in order:
+    for position, name in enumerate(order, start=1):
         request_control.check_cancelled()
         platform = _PLATFORMS.get(name)
         if platform is None:
@@ -280,6 +281,7 @@ def resolve(
                 value=accumulated,
                 platform=merged_from[0],
                 merged_from=tuple(merged_from),
+                positions_consumed=position,
             )
         logger.debug("%s 给的 %s 还不够，继续下一个平台", name, capability)
 
@@ -291,7 +293,8 @@ def resolve(
         return None
     # 走完全部平台仍不"够"，但拿到了部分结果——半个结果也比没有强。
     return Resolved(
-        value=accumulated, platform=merged_from[0], merged_from=tuple(merged_from)
+        value=accumulated, platform=merged_from[0], merged_from=tuple(merged_from),
+        positions_consumed=len(order),
     )
 
 

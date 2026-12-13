@@ -133,6 +133,7 @@ class FundFlowResult:
     frame: object
     provider: str
     complete: bool
+    positions_consumed: int = 0
 
 
 def _honours_contract(value) -> bool:
@@ -315,6 +316,7 @@ class FundFlowNeed:
 
     history_rows: int = 0             # 需要的历史行数（full 的历史表）
     pinned_date: Optional[str] = None  # 钉日期：历史里必须有这一天
+    observed_history_rows: int = 0    # K 线确认至少应有的行数，汇合后才可得
 
 
 def satisfies(history: Optional[FundFlowHistory], need: FundFlowNeed) -> bool:
@@ -441,26 +443,22 @@ def resolve(
     if resolved is None:
         return None
     history: FundFlowHistory = resolved.value
-    return FundFlowResult(frame=history.frame, provider=resolved.source, complete=history.complete)
+    return FundFlowResult(history.frame, resolved.source, history.complete, resolved.positions_consumed)
 
 
 def registered() -> tuple:
     return pf.registered(CAPABILITY)
 
 
-def split_order(order: tuple) -> tuple:
-    """把配置顺序切成（页面之前的同步段，页面之后的同步段）。
+def execution_order(order: tuple[str, ...]) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """切出可并行的免费同步前缀；其后的配置位置原样保留。
 
-    页面兜底（``fund_flow_page``）走浏览器、绑事件循环，进不了线程池里的同步
-    provider 链，由编排层在 gather 之后执行。它在配置里的位置决定网关级
-    （``eastmoney_gateway``）排在它前面还是后面——目标顺序是
-    ``eastmoney,eastmoney_delay,fund_flow_page,eastmoney_gateway``：页面是免费的，
-    排在付费级前面。配置里没写页面就不走页面（``mcp_app`` 按链推导
-    ``requirements.fund_flow_page``），默认链里有它。
+    页面需要事件循环，付费网关需要先用 K 线日期验证当前结果。两者都在
+    gather 之后执行，不能越过它们先问后来配置的免费源。
     """
-    if "fund_flow_page" in order:
-        index = order.index("fund_flow_page")
-        return order[:index], order[index + 1:]
+    for index, name in enumerate(order):
+        if name in {"fund_flow_page", "eastmoney_gateway"}:
+            return order[:index], order[index:]
     return order, ()
 
 
@@ -480,5 +478,5 @@ __all__ = [
     "registered",
     "resolve",
     "satisfies",
-    "split_order",
+    "execution_order",
 ]

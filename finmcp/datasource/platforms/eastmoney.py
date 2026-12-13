@@ -465,8 +465,8 @@ class EastmoneyGatewayPlatform(pf.Platform):
     """同一个 push2his 资金流接口，但强制走付费网关传输。
 
     与 ``EastmoneyPlatform`` 的差别只在传输：URL、参数、解析、契约完全一致——
-    网关只是传输，不产生第二种数据形态。排在链尾，前面任何一级满足了需求
-    就轮不到它（不花积分）。``degraded()`` 保持默认的 False：网关可不可用
+    网关只是传输，不产生第二种数据形态。按配置位置执行，前面已经满足需求
+    就轮不到它。``degraded()`` 保持默认的 False：网关可不可用
     由 ``GatewayClient`` 自己的冷却表达，不跟伪装通道的状态走。
     """
 

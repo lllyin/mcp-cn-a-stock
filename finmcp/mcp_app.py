@@ -280,10 +280,7 @@ async def fetch_batch_reports(
     date_label = f", date={date}" if date else ""
     requirements = FetchRequirements(
         fund_flow_rows=max(1, int(fund_flow_limit or 15)),
-        # 页面兜底走不走完全由 FUND_FLOW_PROVIDERS 决定：链里配了 fund_flow_page，
-        # 所有模式都在主源/delay 之后先试页面，页面也没拿到才轮到链尾的付费网关。
-        # 不按工具类型砍——brief/medium 的当日资金流同样值得先过这道免费关，
-        # 跳过它的替代代价是网关积分。
+        # 各模式均按 FUND_FLOW_PROVIDERS 的配置位置使用页面。
         fund_flow_page=("fund_flow_page" in fund_flow_source.configured_order()),
         fund_flow_pinned_date=date,
         # 只有 full 渲染历史表，所以只有 full 的资金流需求带行数——钉日期时也一样。

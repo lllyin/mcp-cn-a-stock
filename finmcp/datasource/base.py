@@ -32,7 +32,7 @@ class FetchRequirements:
     fund_flow_rows: int = 15
     #: 资金流历史取不到时，允不允许去浏览器页面补。由配置链推导（mcp_app：
     #: FUND_FLOW_PROVIDERS 里配了 fund_flow_page 就为真），不再按工具类型砍——
-    #: 页面是付费网关前的最后一级免费途径，brief/medium 的当日资金流同样先过它。
+    #: brief/medium 同样按配置位置使用页面，不固定在网关之前。
     fund_flow_page: bool = True
     #: 钉日期查询的目标日期（YYYY-MM-DD）。资金流链按它判断部分帧够不够：钉的那天的
     #: 那一行就在历史帧里，部分帧没命中就得继续问下一个源，命中即停。

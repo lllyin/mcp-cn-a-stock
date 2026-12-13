@@ -205,7 +205,7 @@ HTTP channel mode=direct reason=requested hooked_hosts=4
 
 ### AkShare Proxy Patch
 
-`AKSHARE_PROXY_ENABLED` **默认关闭**：网关是付费的，每次认证都计积分，而 `impersonate` 在
+`AKSHARE_PROXY_ENABLED` **默认关闭**：网关下发新凭据时扣积分，而 `impersonate` 在
 同样这四个主机上已经能独立取到数据。关闭时不导入、不安装 `akshare_proxy_patch`，AkShare
 走原生请求链路。该开关只作为 `auto` 的判定输入，不再单独触发安装；修改后需要重启服务。
 
@@ -218,9 +218,9 @@ AKSHARE_PROXY_TOKEN=...
 AKSHARE_PROXY_RETRY=30
 ```
 
-一次 MCP 调用可能产生多个命中代理的 HTTP 请求，失败重试还会放大请求数。因此真实并发
-benchmark 应以代理尝试数设置预算，不能用 MCP 调用次数估算积分消耗。高样本并发测试应优先使用
-冻结 fixture 或延迟回放，只用少量真实调用校准网络方向。
+一次 MCP 调用可能发出多次代理请求；同一份有效凭据可供多次请求复用，不重复扣积分。
+压测分别记录代理发送数（上游负载）和新凭据签发数（积分口径，以网关账单为准）。
+高样本并发测试优先用固定输入或延迟回放，仅用少量真实请求校准。
 
 降低重试次数可能改变最终成功率和错误内容，属于可靠性策略变更，不应混入纯性能优化。
 

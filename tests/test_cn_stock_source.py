@@ -2257,6 +2257,277 @@ async def test_paid_counts_real_gateway_sends_not_reaching_the_tier(
     assert outcomes and f"paid={expected_paid}" in outcomes[-1]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario, order, expected, paid", [
+    ("aligned", "eastmoney,eastmoney_delay,eastmoney_gateway,fund_flow_page",
+     ["free", "gateway"], "1"),
+    ("lagging", "eastmoney,eastmoney_delay,eastmoney_gateway,fund_flow_page",
+     ["free", "gateway", "page"], "1"),
+    ("free_lagging", "eastmoney,eastmoney_delay,eastmoney_gateway,fund_flow_page",
+     ["free", "gateway"], "1"),
+    ("page_satisfies", "eastmoney_gateway,fund_flow_page,eastmoney_gateway",
+     ["gateway", "page"], "1"),
+    ("repeat", "eastmoney_gateway,fund_flow_page,eastmoney_gateway",
+     ["gateway", "page", "gateway"], "1"),
+    ("disabled_page", "fund_flow_page,eastmoney_gateway", ["gateway"], "1"),
+])
+async def test_configured_fund_flow_stage_order(monkeypatch, caplog, scenario, order, expected, paid):
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", order)
+    monkeypatch.setattr(source_module, "_settled_trading_day", lambda: datetime.date(2026, 6, 16))
+    monkeypatch.setattr(source_module.market_session, "now_shanghai",
+                        lambda now=None: datetime.datetime(2026, 6, 16, 16, 30))
+    monkeypatch.setattr(source_module, "_empty_probe_fresh", lambda *args: None)
+    monkeypatch.setattr(source_module, "_record_empty_probe", lambda *args: None)
+    if scenario == "disabled_page":
+        monkeypatch.setattr(source_module, "FUND_FLOW_PAGE_ENABLED", False)
+    calls = []
+    sends = 0
+    monkeypatch.setattr(source_module.gateway, "gateway_sends_in_current_thread", lambda: sends)
+
+    def result(provider, lagging=False):
+        frame = _fund_flow_frame_of(4, end=datetime.date(2026, 6, 15 if lagging else 16))
+        return {"fund_flow": frame, "is_market": False,
+                **({"complete": True} if provider != "page_fallback" else {}),
+                "provider": provider}
+
+    def sync(code, symbol, need=None, order=None):
+        nonlocal sends
+        if order == ("eastmoney", "eastmoney_delay") or order == ():
+            calls.append("free")
+            if scenario == "free_lagging":
+                return result("eastmoney", lagging=True)
+            return source_module._fetch_failure("fund_flow")
+        if scenario == "free_lagging" and order != ("eastmoney_gateway",):
+            calls.append("free")
+            return result("eastmoney", lagging=True)
+        assert "eastmoney_gateway" in order
+        calls.append("gateway")
+        sends += 1
+        if scenario in {"page_satisfies", "repeat"} and sends == 1:
+            return source_module._fetch_failure("fund_flow")
+        return result("eastmoney_gateway", lagging=scenario == "lagging")
+
+    async def page(symbol, **kwargs):
+        calls.append("page")
+        return None if scenario == "repeat" else result("page_fallback")
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", sync)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", page)
+    with caplog.at_level("INFO", logger="finmcp"):
+        stock = await datasource.fetch_stock_data_with_requirements(
+            "SH600519", "2024-01-01", "2026-06-16",
+            requirements=FetchRequirements(finance=False, realtime=False, fund_flow_rows=4),
+        )
+    assert calls == expected
+    assert not stock.fetch_failures
+    assert len(stock.fund_flow_history["DATE"]) == (5 if scenario in {"lagging", "free_lagging"} else 4)
+    assert stock.fund_main_amount[-1] == -100.0
+    outcome = next(r.getMessage() for r in caplog.records if "fund_flow_outcome" in r.getMessage())
+    assert f"last_date=2026-06-16 data_date=2026-06-16 paid={paid}" in outcome
+
+
+@pytest.mark.asyncio
+async def test_lagging_free_prefix_resumes_at_the_untried_position(monkeypatch):
+    from finmcp.datasource.platforms import eastmoney
+    from finmcp.datasource.fund_flow_source import FundFlowHistory
+
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv(
+        "FUND_FLOW_PROVIDERS", "eastmoney,eastmoney_delay,eastmoney_gateway,fund_flow_page",
+    )
+    monkeypatch.setattr(source_module.market_session, "now_shanghai",
+                        lambda now=None: datetime.datetime(2026, 6, 16, 16, 30))
+    calls = []
+
+    def primary(*args):
+        calls.append("eastmoney")
+        return FundFlowHistory(_fund_flow_frame_of(4, datetime.date(2026, 6, 15)))
+
+    def delay(*args):
+        calls.append("eastmoney_delay")
+        return FundFlowHistory(_fund_flow_frame_of(1), complete=False)
+
+    monkeypatch.setattr(eastmoney.EastmoneyPlatform, "degraded", lambda self: False)
+    monkeypatch.setattr(eastmoney.EastmoneyPlatform, "fetch_fund_flow", primary)
+    monkeypatch.setattr(eastmoney.EastmoneyDelayPlatform, "fetch_fund_flow", delay)
+    stock = await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2024-01-01", "2026-06-16",
+        requirements=FetchRequirements(finance=False, realtime=False, fund_flow_rows=4),
+    )
+    assert calls == ["eastmoney", "eastmoney_delay"]
+    assert len(stock.fund_flow_history["DATE"]) == 5
+    assert not stock.fetch_failures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("first_sends, learned, expected_paid", [
+    (1, False, "1"), (0, False, "gated"), (0, True, "skipped"),
+])
+async def test_repeated_gateway_accounts_for_all_configured_positions(
+    monkeypatch, first_sends, learned, expected_paid,
+):
+    datasource = CNStockDataSource()
+    pending = ("eastmoney_gateway", "fund_flow_page", "eastmoney_gateway")
+    day = datetime.date(2026, 6, 16)
+    monkeypatch.setattr(source_module, "_empty_probe_fresh",
+                        lambda symbol, target, leg: time.monotonic() if learned and leg == "gateway" else None)
+    calls = []
+    sends = 0
+
+    def gateway(*args):
+        nonlocal sends
+        if not calls:
+            sends += first_sends
+        calls.append("gateway")
+        return source_module._fetch_failure("fund_flow")
+
+    async def page(*args, **kwargs):
+        calls.append("page")
+
+    monkeypatch.setattr(source_module.gateway, "gateway_sends_in_current_thread", lambda: sends)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", gateway)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", page)
+    _, paid = await datasource._run_fund_flow_tail_inner(
+        "600519", "SH600519", FetchRequirements(),
+        source_module.fund_flow_source.FundFlowNeed(), pending, day, {},
+    )
+    assert calls == (["page"] if learned else ["gateway", "page", "gateway"])
+    assert paid == expected_paid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", ["pinned_day", "tier", "history", "older_tier", "older_close", "infinite"])
+async def test_gateway_first_does_not_skip_a_page_that_can_fill_data(monkeypatch, missing):
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "eastmoney_gateway,fund_flow_page")
+    monkeypatch.setattr(source_module, "_empty_probe_fresh", lambda *args: None)
+    complete = _fund_flow_frame_of(4)
+    gap = complete.copy()
+    if missing == "history":
+        kline = pd.concat([_sample_kline_frame().assign(日期=day) for day in complete["日期"]])
+        monkeypatch.setattr(datasource, "_fetch_kline_sync",
+                            lambda *args: {"adjusted": kline, "unadj": kline})
+        gap = gap.tail(1)
+    elif missing == "pinned_day":
+        gap = gap[gap["日期"] != datetime.date(2026, 6, 15)]
+    elif missing == "older_close":
+        gap.loc[gap.index[-2], "收盘价"] = float("nan")
+    else:
+        index = gap.index[-2 if missing == "older_tier" else -1]
+        gap.loc[index, "小单净流入-净占比"] = float("inf" if missing == "infinite" else "nan")
+    pages = []
+
+    def gateway(*args):
+        return {"fund_flow": gap, "complete": True, "provider": "eastmoney_gateway"}
+
+    async def page(symbol, **kwargs):
+        pages.append(symbol)
+        return {"fund_flow": complete, "provider": "page_fallback"}
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", gateway)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", page)
+    stock = await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2024-01-01", "2026-06-16",
+        requirements=FetchRequirements(
+            finance=False, realtime=False, fund_flow_rows=4,
+            fund_flow_pinned_date="2026-06-15" if missing == "pinned_day" else None,
+        ),
+    )
+    assert pages == ["SH600519"]
+    assert len(stock.fund_flow_history["DATE"]) == 4
+    assert stock.fund_flow_history["S_R"].tolist() == pytest.approx([0.0173] * 4)
+    assert stock.fund_flow_history["CLOSE"].tolist() == pytest.approx([3286.55] * 4)
+
+
+@pytest.mark.asyncio
+async def test_gateway_and_page_stop_when_they_fill_a_short_kline_window(monkeypatch):
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "eastmoney_gateway,fund_flow_page,eastmoney_gateway")
+    monkeypatch.setattr(source_module, "_empty_probe_fresh", lambda *args: None)
+    days = _fund_flow_frame_of(2)
+    kline = pd.concat([_sample_kline_frame().assign(日期=day) for day in days["日期"]])
+    monkeypatch.setattr(datasource, "_fetch_kline_sync", lambda *args: {"adjusted": kline, "unadj": kline})
+    calls = []
+
+    def gateway(*args):
+        calls.append("gateway")
+        return {"fund_flow": days.tail(1), "complete": True, "provider": "eastmoney_gateway"}
+
+    async def page(symbol, **kwargs):
+        return {"fund_flow": days.head(1), "provider": "page_fallback"}
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", gateway)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", page)
+    result = await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2024-01-01", "2026-06-16",
+        requirements=FetchRequirements(finance=False, realtime=False, fund_flow_rows=4),
+    )
+    assert calls == ["gateway"]
+    assert len(result.fund_flow_history["DATE"]) == 2
+    assert not result.fetch_failures
+
+
+@pytest.mark.asyncio
+async def test_gateway_only_order_reuses_warm_fund_flow_cache(monkeypatch):
+    from finmcp import cache
+
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "eastmoney_gateway")
+    monkeypatch.setitem(cache._caches, "fund_flow", cache.Cache(
+        cache.FUND_FLOW_NAMESPACE, enabled=True, disk_enabled=False,
+    ))
+    calls = []
+
+    def fetch(code, symbol, need=None, order=None):
+        calls.append(order)
+        return {"fund_flow": _fund_flow_frame_of(4), "complete": True,
+                "provider": "eastmoney_gateway"}
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", fetch)
+    requirements = FetchRequirements(finance=False, realtime=False, fund_flow_rows=4)
+    results = [await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2024-01-01", "2026-06-16", requirements,
+    ) for _ in range(2)]
+    assert calls == [("eastmoney_gateway",)]
+    assert results[0].fund_flow_history["DATE"].tolist() == results[1].fund_flow_history["DATE"].tolist()
+    assert not results[1].fetch_failures
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warm", [False, True])
+async def test_disabled_fund_flow_keeps_existing_cache_and_failure_semantics(monkeypatch, warm):
+    from finmcp import cache
+
+    datasource = CNStockDataSource()
+    _fund_flow_orchestration_stubs(monkeypatch, datasource)
+    monkeypatch.setenv("FUND_FLOW_PROVIDERS", "off")
+    monkeypatch.setitem(cache._caches, "fund_flow", cache.Cache(
+        cache.FUND_FLOW_NAMESPACE, enabled=True, disk_enabled=False,
+    ))
+    if warm:
+        cache.put_value("fund_flow", "SH600519", {
+            "fund_flow": _fund_flow_frame_of(4), "complete": True, "provider": "eastmoney",
+        })
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("disabled fund flow sent an upstream request")
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", unexpected)
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", unexpected)
+    result = await datasource.fetch_stock_data_with_requirements(
+        "SH600519", "2024-01-01", "2026-06-16",
+        requirements=FetchRequirements(finance=False, realtime=False, fund_flow_rows=4),
+    )
+    assert result.fetch_failures == ([] if warm else ["fund_flow"])
+    assert bool(result.fund_flow_history) == warm
+
+
 # --- 资金流最后一行必须对齐数据日期（K 线最后一根） --------------------------
 #
 # 报告只写一个"数据日期"，资金流那段没有自己的日期：对不上就是错的数据。
@@ -2521,6 +2792,52 @@ async def test_a_proven_missing_row_is_not_probed_again_within_the_ttl(monkeypat
 
     # 修复前是 3 次页面 + 3 次网关；止损后只有第一次真试
     assert calls == {"page": 1, "gateway": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider, leg", [("fund_flow_page", "page"), ("eastmoney_gateway", "gateway")])
+async def test_identical_lagging_response_still_records_empty_probe(monkeypatch, provider, leg):
+    datasource = CNStockDataSource()
+    monkeypatch.setattr(source_module, "_fund_flow_empty_probes", source_module.collections.OrderedDict())
+    day = datetime.date(2026, 6, 16)
+    lagging = {"fund_flow": _fund_flow_frame_of(4, day - datetime.timedelta(days=1)),
+               "complete": True, "provider": "eastmoney"}
+    response = {**lagging, "provider": provider}
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", lambda *args: response)
+
+    async def page(*args, **kwargs):
+        return response
+
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_from_page", page)
+    await datasource._run_fund_flow_tail_inner(
+        "600519", "SH600519", FetchRequirements(), source_module.fund_flow_source.FundFlowNeed(),
+        (provider,), day, lagging,
+    )
+    assert source_module._empty_probe_fresh("SH600519", day, leg) is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pinned_query", [False, True])
+async def test_history_need_ignores_unrelated_live_day_empty_probe(monkeypatch, pinned_query):
+    datasource = CNStockDataSource()
+    monkeypatch.setattr(source_module, "_fund_flow_empty_probes", source_module.collections.OrderedDict())
+    day = datetime.date(2026, 6, 16)
+    pinned = day - datetime.timedelta(days=1)
+    source_module._record_empty_probe("SH600519", day, "gateway")
+    response = {"fund_flow": _fund_flow_frame_of(4, pinned),
+                "complete": True, "provider": "eastmoney_gateway"}
+    monkeypatch.setattr(datasource, "_fetch_fund_flow_sync", lambda *args: response)
+    current = {} if pinned_query else {
+        "fund_flow": _fund_flow_frame_of(1, day), "complete": False, "provider": "eastmoney_delay",
+    }
+    result, _ = await datasource._run_fund_flow_tail_inner(
+        "600519", "SH600519", FetchRequirements(),
+        source_module.fund_flow_source.FundFlowNeed(
+            history_rows=4, pinned_date=pinned.isoformat() if pinned_query else None,
+        ),
+        ("eastmoney_gateway",), day, current,
+    )
+    assert len(result["fund_flow"]) == (4 if pinned_query else 5)
 
 
 @pytest.mark.asyncio
@@ -2807,6 +3124,9 @@ async def test_a_follower_with_a_bigger_need_runs_its_own_tail(monkeypatch):
         _empty_probes_delay_frame(rows=1, end=datetime.date(2026, 6, 16)),
     )
 
+    kline = pd.concat([_sample_kline_frame().assign(日期=day)
+                       for day in _fund_flow_frame_of(2)["日期"]])
+    monkeypatch.setattr(datasource, "_fetch_kline_sync", lambda *args: {"adjusted": kline, "unadj": kline})
     brief_req = FetchRequirements(fund_flow_page=True, fund_flow_history_table=False)
     full_req = FetchRequirements(fund_flow_page=True, fund_flow_rows=60)
     await asyncio.gather(

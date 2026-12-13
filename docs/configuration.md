@@ -69,7 +69,7 @@
 | `AUTO_PROXY_RECOVERY_INTERVAL_SECONDS` | 相邻两次恢复探测的最小间隔秒数；间隔内的本地成功不累计 | 秒（默认 `60`） |
 | `GATEWAY_TRANSPORT` | 网关传输实现；接新的代理库时在 `gateway.py` 写一个 `GatewayTransport` 实现再加一个可选值 | 默认 `akshare_proxy_patch` |
 | `GATEWAY_AUTH_REUSE_SECONDS` | 一份网关出口凭据的复用上限；出口死亡是静默的，由失败即作废兜住 | 秒（默认 `600`） |
-| `GATEWAY_SINGLEFLIGHT_WAIT_SECONDS` | 同一主机同一接口族已有网关请求在飞时，其余请求等它出结果的上限。只管通道层自动回退（基本数据、K 线等，后面还有别的源可退）；资金流链尾的网关级后面没有回退，会等满领头请求的最坏耗时（换出口次数 ×（认证超时 + 请求超时）），不看这一项 | 秒（默认 `5`） |
+| `GATEWAY_SINGLEFLIGHT_WAIT_SECONDS` | 同一主机同一接口族已有网关请求在飞时，其余请求等它出结果的上限。只管通道层自动回退（基本数据、K 线等，后面还有别的源可退）；资金流配置链中显式调用的网关按领头请求的最坏耗时等待，不看这一项 | 秒（默认 `5`） |
 
 从旧版本升级时注意：这个开关以前默认开启，现在需要显式写 `AKSHARE_PROXY_ENABLED=1`
 才会继续走网关，否则自动降级到 `impersonate`。
@@ -90,7 +90,7 @@
 | `LOG_FILE` | 服务日志文件的路径，`health` 工具读它算可用率和耗时。`start.sh` 启动时会把实际路径传进来，正常不用配 | 路径（默认 `logs/cn-stock-mcp.log`） |
 | `LOG_RETENTION_DAYS` | 归档日志保留几天。每次启动会把上一轮日志存成一份归档，超过这个天数的清掉。`health` 默认把归档一起统计，所以这个值决定它最多能回看多久 | 天数，`0` 表示不留归档（默认 `3`） |
 | `TRADING_CALENDAR_PROVIDERS` | 判「今天开不开市」的日历来源：<br>`sina` 上交所公布的交易日名单，最权威<br>`holiday_cn` [NateScarlet/holiday-cn](https://github.com/NateScarlet/holiday-cn) 的国务院放假安排换算而来，与交易所名单的差异只在个别调休日<br>`weekday` 兜底，周一到周五算交易日——长假会被整段算成交易日，所以放最后 | `sina`<br>`holiday_cn`<br>`weekday`<br>`off`<br>（默认 `sina,holiday_cn,weekday`） |
-| `FUND_FLOW_PROVIDERS` | 个股/指数资金流的来源顺序，前一级满足需求就停：<br>`eastmoney` 给全部历史<br>`eastmoney_delay` 只回当日一行，但主源拒绝当前出口时它还通<br>`fund_flow_page` 浏览器加载资金流向页面，不花积分，代价是一次页面加载；从链里去掉就不走页面<br>`eastmoney_gateway` 同一个接口走付费网关，放在页面之后才不花冤枉钱 | `eastmoney`<br>`eastmoney_delay`<br>`fund_flow_page`<br>`eastmoney_gateway`<br>`off`<br>（默认 `eastmoney,eastmoney_delay,fund_flow_page`） |
+| `FUND_FLOW_PROVIDERS` | 个股/指数资金流的来源顺序，前一级满足需求就停：<br>`eastmoney` 给全部历史<br>`eastmoney_delay` 只回当日一行，但主源拒绝当前出口时它还通<br>`fund_flow_page` 浏览器加载资金流向页面，不花积分，代价是一次页面加载；从链里去掉就不走页面<br>`eastmoney_gateway` 同一个接口走网关代理；放在页面前可能减少尾延迟，但可能增加代理请求。扣分取决于新凭据签发，不按代理请求计；放在页面后则优先使用免费页面 | `eastmoney`<br>`eastmoney_delay`<br>`fund_flow_page`<br>`eastmoney_gateway`<br>`off`<br>（默认 `eastmoney,eastmoney_delay,fund_flow_page`） |
 | `REALTIME_FUND_FLOW_PROVIDERS` | 没有资金流向页面的标的（科创 50 等）盘中实时资金流的来源，给当日累计的五档净流入；有页面的标的不走这里 | `eastmoney_delay`<br>`off`<br>（默认 `eastmoney_delay`） |
 | `SECTOR_FUND_FLOW_PROVIDERS` | 板块资金流的取数顺序：<br>`eastmoney` 字段全<br>`eastmoney_dataapi` 只有主力净额，但主源连不上时它还通；报告备注里会标出是降级源 | `eastmoney`<br>`eastmoney_dataapi`<br>`off`<br>（默认 `eastmoney,eastmoney_dataapi`） |
 | `MARKET_MAP_PROVIDERS` | 市场云图的来源顺序：<br>`eastmoney` 主集群<br>`eastmoney_delay` 同口径备用集群 | `eastmoney`<br>`eastmoney_delay`<br>`off`<br>（默认 `eastmoney,eastmoney_delay`） |
@@ -102,6 +102,10 @@
 | `KLINE_MAX_GAP_TRADING_DAYS` | 相邻两根 K 线之间允许缺多少个**交易日**，超过就判该源失败、让链路回退。防的是「序列断裂」——列是齐的、数值也在合理区间，源「成功」返回，但涨跌幅会跨缺口计算、均线全错。单位是交易日而非自然日，所以长假在结构上就是 0，阈值只用来容忍停牌（10 是 2018 年后重大资产重组停牌的上限）。是偏好不是硬条件：每个源都带同样缺口时（真实长期停牌）会宽松再问一轮并放行，不会让 K 线整段缺失 | 交易日，`0` 关闭（默认 `10`） |
 
 ## 资金流页面兜底
+
+`FUND_FLOW_PROVIDERS` 按逗号分隔的位置执行；累积结果满足本次查询就停，不自动重试链上未配置的位置。
+例如 `eastmoney_gateway,fund_flow_page,eastmoney_gateway` 中，只有第一段网关和页面都未补齐才会到第二段网关；
+每个位置仍受该来源已有的冷却、并发和空探测保护。
 
 东财资金流接口不可用时，改用浏览器加载东财的资金流向页面取同一份数据，也就是
 `FUND_FLOW_PROVIDERS` 里的 `fund_flow_page` 那一级，默认开启。这条路不花网关积分，
@@ -117,7 +121,7 @@
 | `FUND_FLOW_PAGE_REUSE_SECONDS` | 同一标的页面解析结果的复用窗口，避免一次请求内重复加载同一页面 | 秒，`0` 关闭复用（默认 `30`） |
 | `FUND_FLOW_PAGE_MAX_LOADS` | 单次请求允许的页面加载次数，只在没拿到数据时才会用掉。被拒直接换 tab，不 reload；别调大，被拒后每多开一个 tab 都消耗同一出口的频率额度，会把偶发的拒绝放大成整批滑块，合适的值用 `scripts/probe_tuning.py` 量 | 正整数（默认 `2`） |
 | `FUND_FLOW_PAGE_RETRY_DELAY_MS` | 重试刷新之前的随机等待区间，只作用在重试路径上 | `下界,上界` 毫秒<br>单个数字为固定值<br>`0` 关闭<br>（默认 `250,350`） |
-| `FUND_FLOW_PAGE_OPEN_AFTER_FAILURES` | 实时页面加载多少次被拒后暂停实时路径（历史兜底不熔断，它是付费网关前的最后一级免费途径） | 正整数（默认 `4`） |
+| `FUND_FLOW_PAGE_OPEN_AFTER_FAILURES` | 实时页面加载多少次被拒后暂停实时路径（历史兜底不熔断，与付费网关的先后由配置决定） | 正整数（默认 `4`） |
 | `FUND_FLOW_PAGE_FAILURE_WINDOW_SECONDS` | 上一项按这个滑动窗口计数 | 秒，`0` 退回连续计数（默认 `60`） |
 | `FUND_FLOW_PAGE_COOLDOWN_SECONDS` | 实时路径的暂停时长 | 秒（默认 `60`） |
 | `FUND_FLOW_EMPTY_PROBE_SECONDS` | 日期对齐门的空探测有效期：探到目标日的行在上游不存在后，这段时间内同一（标的, 目标日）不再重复付页面/网关。按落地窗口的最大值量（probe_tuning 的 fund-flow-landing 项），量不到样本时宁小勿大 | 秒（默认 `3600`） |
