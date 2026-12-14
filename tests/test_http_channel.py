@@ -340,7 +340,7 @@ def test_failed_impersonation_replay_is_bounded(monkeypatch):
 
 def test_auto_proxy_request_gets_the_same_timeout(monkeypatch):
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
     seen = []
 
@@ -379,7 +379,7 @@ def test_auto_uses_gateway_only_after_local_request_fails(monkeypatch):
     )
 
     response = std_requests.Session().request(
-        "GET", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+        "GET", "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     )
 
     assert response.status_code == 200
@@ -400,7 +400,7 @@ def test_auto_does_not_use_gateway_when_local_request_succeeds(monkeypatch):
     )
 
     assert std_requests.Session().request(
-        "GET", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+        "GET", "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     ) == "local"
     assert proxy_calls == []
 
@@ -410,7 +410,7 @@ def test_auto_proxy_is_bounded_by_failure_threshold_and_cooldown(monkeypatch):
     original = getattr(std_requests, "_qtf_original_session", std_requests.Session)
     monkeypatch.setattr(original, "request", lambda *args, **kwargs: (_ for _ in ()).throw(ConnectionError("blocked")))
 
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     assert channel._auto_proxy_request(original, object(), "GET", url, {}) is None
     assert transport.auth_calls == 0
     for _ in range(channel.AUTO_PROXY_AFTER_FAILURES):
@@ -420,7 +420,7 @@ def test_auto_proxy_is_bounded_by_failure_threshold_and_cooldown(monkeypatch):
     assert channel._auto_proxy_request(original, object(), "GET", url, {}) is None
     assert transport.auth_calls == 1
     # 冷却在传输层（GatewayClient），按 (host, 接口族) 记
-    client_state = client._states[("push2his.eastmoney.com", "fflow")]
+    client_state = client._states[("push2his.eastmoney.com", "kline")]
     assert client_state.cooldown_until > channel.time.monotonic()
     assert channel._auto_proxy_request(original, object(), "GET", url, {}) is None
     assert transport.auth_calls == 1
@@ -430,12 +430,12 @@ def test_auto_proxy_state_is_per_host(monkeypatch):
     """per-host 状态机的核心：一个 host 的失败/恢复不影响另一个。
 
     起因是全局版本的实测：push2delay 的本地成功把 push2his 刚攒出来的
-    网关回退状态清掉，fflow 的失败计数永远攒不到阈值，38 次主源失败
+    网关回退状态清掉，kline 的失败计数永远攒不到阈值，38 次主源失败
     一次都没走到网关。
     """
     channel._auto_proxy = True
     channel._auto_proxy_states.clear()
-    url_his = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url_his = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     url_p2 = "https://push2.eastmoney.com/api/qt/stock/get"
     for _ in range(channel.AUTO_PROXY_AFTER_FAILURES - 1):
         channel._record_auto_proxy_local_failure(url_his)
@@ -487,9 +487,6 @@ def _enable_auto_proxy(monkeypatch, auths=None, **client_kwargs):
     transport = _FakeGatewayTransport(auths or ["http://proxy-a:1"])
     client = gateway.GatewayClient(transport, **client_kwargs)
     monkeypatch.setattr(gateway, "get_gateway_client", lambda: client)
-    # install 时才算一次的让位判定，测试里显式补——不然请求路径上读的是
-    # "没人装过通道"的初始值。
-    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", False)
     return client, transport
 
 
@@ -497,9 +494,9 @@ def test_auto_proxy_singleflight_per_host(monkeypatch):
     """同一 (host, 接口族) 同时只允许一次网关尝试在飞；leader 失败时
     并发的 follower 直接走原有回退链，不再付一次费。"""
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
-    key = ("push2his.eastmoney.com", "fflow")
+    key = ("push2his.eastmoney.com", "kline")
     client_state = client._state(key)
     client_state.in_flight = True
     client_state.leader_ok = False
@@ -519,9 +516,9 @@ def test_auto_proxy_singleflight_per_host(monkeypatch):
 def test_auto_proxy_clears_in_flight_after_an_attempt(monkeypatch):
     """在飞标志必须在结束后复位，否则一次尝试会永久挡住后续回退。"""
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
-    key = ("push2his.eastmoney.com", "fflow")
+    key = ("push2his.eastmoney.com", "kline")
 
     class Original:
         @staticmethod
@@ -535,7 +532,7 @@ def test_auto_proxy_clears_in_flight_after_an_attempt(monkeypatch):
 def test_gateway_200_with_html_body_is_not_a_recovery(monkeypatch):
     """200 但正文是拦截页：不能记成恢复，否则状态机会持续付费。"""
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
 
     class Original:
@@ -546,14 +543,14 @@ def test_gateway_200_with_html_body_is_not_a_recovery(monkeypatch):
             )
 
     assert channel._auto_proxy_request(Original, object(), "GET", url, {}) is None
-    state = client._states[("push2his.eastmoney.com", "fflow")]
+    state = client._states[("push2his.eastmoney.com", "kline")]
     assert state.cooldown_until > channel.time.monotonic()
     assert state.in_flight is False
 
 
 def test_gateway_200_with_valid_json_is_a_recovery(monkeypatch):
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
 
     class FakeResponse:
@@ -571,12 +568,12 @@ def test_gateway_200_with_valid_json_is_a_recovery(monkeypatch):
 
     response = channel._auto_proxy_request(Original, object(), "GET", url, {})
     assert response is not None and response.status_code == 200
-    assert client._state(("push2his.eastmoney.com", "fflow")).cooldown_until == 0.0
+    assert client._state(("push2his.eastmoney.com", "kline")).cooldown_until == 0.0
 
 
 def test_gateway_200_with_broken_json_is_not_a_recovery(monkeypatch):
     client, transport = _enable_auto_proxy(monkeypatch)
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     channel._auto_proxy_state("push2his.eastmoney.com")["active"] = True
 
     class FakeResponse:
@@ -593,7 +590,7 @@ def test_gateway_200_with_broken_json_is_not_a_recovery(monkeypatch):
             return FakeResponse()
 
     assert channel._auto_proxy_request(Original, object(), "GET", url, {}) is None
-    state = client._states[("push2his.eastmoney.com", "fflow")]
+    state = client._states[("push2his.eastmoney.com", "kline")]
     assert state.cooldown_until > channel.time.monotonic()
 
 
@@ -614,7 +611,7 @@ def test_retryable_status_from_plain_replay_goes_to_gateway(monkeypatch):
         lambda *args: gateway_calls.append(args)
         or types.SimpleNamespace(status_code=200),
     )
-    url = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 
     response = std_requests.Session().request("GET", url)
 
@@ -641,7 +638,7 @@ def test_client_error_status_is_not_retried_via_gateway(monkeypatch):
     )
 
     response = std_requests.Session().request(
-        "GET", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+        "GET", "https://push2his.eastmoney.com/api/qt/stock/kline/get"
     )
 
     assert response.status_code == 404
@@ -1032,7 +1029,7 @@ class TestAutoProxyRecoveryAndRotation:
     白付一次认证；而旧版"一次本地成功立即退出回退"会让状态来回抖。
     """
 
-    URL = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
+    URL = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 
     def _activate(self):
         channel._auto_proxy = True
@@ -1100,7 +1097,7 @@ class TestAutoProxyRecoveryAndRotation:
             original, object(), "GET", self.URL, {}
         ) is None
         assert transport.invalidated == ["http://proxy-a:1"]  # 坏出口已作废
-        state = client._states[("push2his.eastmoney.com", "fflow")]
+        state = client._states[("push2his.eastmoney.com", "kline")]
         assert state.cooldown_until <= channel.time.monotonic() + gateway.AUTO_PROXY_DATA_COOLDOWN_SECONDS + 1
 
     def test_a_gateway_success_keeps_the_cached_auth(self, monkeypatch):
@@ -1208,7 +1205,7 @@ class TestAutoProxyRecoveryAndRotation:
         assert channel._auto_proxy_request(original, object(), "GET", self.URL, {}) is None
         assert transport.auth_calls == 3  # 剩下两次名额都去要了新出口，吐回的还是坏的
         assert len(sends) == 1  # 第二次没发数据请求
-        state = client._states[("push2his.eastmoney.com", "fflow")]
+        state = client._states[("push2his.eastmoney.com", "kline")]
         assert state.cooldown_until > channel.time.monotonic() + gateway.AUTO_PROXY_COOLDOWN_SECONDS - 5
 
     def test_the_failure_log_masks_proxy_credentials(self, monkeypatch, caplog):
@@ -1301,7 +1298,6 @@ def test_channel_yields_fflow_when_the_orchestration_has_a_gateway(monkeypatch):
             calls.append(1)
             return types.SimpleNamespace(status_code=200)
 
-    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", (True, False))
     fflow = "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"
     kline = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
 
@@ -1314,22 +1310,25 @@ def test_channel_yields_fflow_when_the_orchestration_has_a_gateway(monkeypatch):
 
 
 @pytest.mark.parametrize("daily,minute", [(True, False), (False, True), (True, True), (False, False)])
-def test_auto_gateway_ownership_is_independent_for_day_and_minute(monkeypatch, daily, minute):
+def test_auto_never_bills_fund_flow_with_or_without_explicit_provider(monkeypatch, daily, minute):
     _, transport = _enable_auto_proxy(monkeypatch)
     monkeypatch.setenv("FUND_FLOW_PROVIDERS", "eastmoney_gateway" if daily else "eastmoney")
     monkeypatch.setenv("REALTIME_FUND_FLOW_PROVIDERS", "eastmoney_gateway" if minute else "eastmoney")
-    monkeypatch.setattr(channel, "_fflow_gateway_in_chain_cache", None)
 
     class Original:
         @staticmethod
         def request(session, method, url, **kwargs):
             return types.SimpleNamespace(status_code=200)
 
-    for host, path, url, owned in (
-        ("push2his", "daykline", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get", daily),
-        ("push2", "kline", "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get", minute),
+    for host, url in (
+        ("push2his", "https://push2his.eastmoney.com/api/qt/stock/fflow/daykline/get"),
+        ("push2", "https://push2.eastmoney.com/api/qt/stock/fflow/kline/get"),
     ):
-        channel._auto_proxy_state(f"{host}.eastmoney.com")["active"] = True
+        state = channel._auto_proxy_state(f"{host}.eastmoney.com")
+        for _ in range(channel.AUTO_PROXY_AFTER_FAILURES):
+            channel._record_auto_proxy_local_failure(url)
+        assert not state["active"]  # 不把同主机的普通行情推入付费状态
+        state["active"] = True
         response = channel._auto_proxy_request(Original, object(), "GET", url, {})
-        assert (response is None) == owned
-    assert transport.auth_calls == int(not (daily and minute))
+        assert response is None
+    assert transport.auth_calls == 0

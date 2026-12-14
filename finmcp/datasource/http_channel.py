@@ -381,38 +381,6 @@ def _plain_then_gateway(base_cls, session, method, url, kwargs, track_auth):
     return response
 
 
-#: 编排链里有没有配网关级。不能在 install 时算——那时 provider 还没注册，
-#: configured_order() 会把 eastmoney_gateway 误判成"未注册平台"返回空链，
-#: 通道层据此不让位，网关就在页面之前被通道层自己调用（23:32 日志实证）。
-#: 改成请求路径上 lazy 判定、进程内只算一次：配置在启动时定死，运行期不会变。
-_fflow_gateway_in_chain_cache: Optional[tuple[bool, bool]] = None
-
-
-def _fflow_gateway_in_chain_cached(host: Optional[str] = None) -> bool:
-    global _fflow_gateway_in_chain_cache
-    if _fflow_gateway_in_chain_cache is None:
-        _fflow_gateway_in_chain_cache = _fflow_gateway_in_chain()
-    value = _fflow_gateway_in_chain_cache
-    if isinstance(value, bool):  # compatibility with older tests and runtime patching
-        return value
-    if host is None:
-        return bool(value[0] or value[1])
-    daily, realtime = value
-    return daily if host == "push2his" else realtime
-
-
-def _fflow_gateway_in_chain() -> tuple[bool, bool]:
-    """Return daily and realtime chain ownership independently."""
-    try:
-        from . import fund_flow_source, realtime_fund_flow_source
-        return (
-            "eastmoney_gateway" in fund_flow_source.configured_order(),
-            "eastmoney_gateway" in realtime_fund_flow_source.configured_order(),
-        )
-    except Exception:  # noqa: BLE001 - config lookup failure leaves channel fallback enabled
-        return False, False
-
-
 def _gateway_send_with(base_cls, session):
     def send(method, url, **kwargs):
         return _bounded_plain_request(base_cls, session, method, url, kwargs)
@@ -431,11 +399,8 @@ def _auto_proxy_request(base_cls, session, method, url, kwargs: dict):
     host = (urlsplit(url).hostname or "?").lower()
     if not _in_auto_proxy_scope(host):
         return None
-    if (gateway.path_family(url) == "fflow"
-            and _fflow_gateway_in_chain_cached(host.split(".")[0])
-            and gateway.get_gateway_client() is not None):
-        # 资金流编排链接了网关级时，fflow 路径让位给它——通道层在这里再拦一次
-        # 就是同一请求付两次费。K 线/base_info 没有编排层链，继续走通道层。
+    # 资金流只允许显式 provider 付费；未配置它不是授权通道层代付。
+    if gateway.path_family(url) == "fflow":
         return None
     with _auto_proxy_lock:
         if not _auto_proxy_state(host)["active"]:
@@ -505,7 +470,7 @@ def gateway_request(method: str, url: str, **kwargs):
     )
 
 def _record_auto_proxy_local_failure(url) -> None:
-    if not _auto_proxy:
+    if not _auto_proxy or gateway.path_family(url) == "fflow":
         return
     host = (urlsplit(url).hostname or "?").lower()
     if not _in_auto_proxy_scope(host):
@@ -525,7 +490,7 @@ def _record_auto_proxy_local_failure(url) -> None:
 
 
 def _record_auto_proxy_local_success(url) -> None:
-    if not _auto_proxy:
+    if not _auto_proxy or gateway.path_family(url) == "fflow":
         return
     host = (urlsplit(url).hostname or "?").lower()
     if not _in_auto_proxy_scope(host):
@@ -987,8 +952,6 @@ def uninstall_http_channel() -> None:
     # per-host 状态一并清空：残留会让重装后的通道继承上一轮的激活/冷却，
     # 测试里也靠它保证隔离。旧版的三个全局计数已废弃，不再存在。
     _auto_proxy_states.clear()
-    global _fflow_gateway_in_chain_cache
-    _fflow_gateway_in_chain_cache = None
     gateway.reset_gateway_client()
 
 

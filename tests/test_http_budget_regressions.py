@@ -197,7 +197,6 @@ def test_stage_expiry_preserves_gateway_eligibility(monkeypatch, redirect_chain,
         channel._auto_proxy_state('push2.eastmoney.com')['active'] = False
     else:
         monkeypatch.setattr(gateway, 'path_family', lambda url: 'fflow')
-        monkeypatch.setattr(channel, '_fflow_gateway_in_chain_cached', lambda host=None: True)
     with pytest.raises(control.BudgetExceeded):
         redirect_chain.run()
     assert redirect_chain.calls == []
