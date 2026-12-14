@@ -959,7 +959,26 @@ def compare_documents(
     diffs = _collapse_lost_sections(diffs)
     _classify(name, diffs)
     note = _drift_note(diffs)
-    factor = _adjustment_drift(diffs)
+    # 先看加法：现金分红对整段价格的位移是常数，而比值必然随价格高低变化。
+    # 颠倒顺序的话，一笔小额分红会因为比值落在 2% 带里先被认成拆分（同一份数据
+    # 两种解释，报出来的原因就不对了）。
+    shift = _additive_drift(diffs)
+    factor = None if shift is not None else _adjustment_drift(diffs)
+    if shift is not None:
+        note = (
+            f"复权基准变化 平移≈{shift:+.3f} 元（现金分红除息：前复权历史价整体"
+            "下移同一金额，与价格高低无关）——价格那几行已折叠；"
+            "涨跌幅由价格水平反推出同一位移才折叠，振幅按量级容差；"
+            "位移对不上已知公司行为的话才要查"
+        )
+        for diff in diffs:
+            if diff.kind != "值变化":
+                continue
+            # 只有价格会平移：现金分红不改变股数，成交量跟着不动。
+            if _PRICE_KEY.search(diff.key):
+                diff.kind = "复权漂移"
+            elif _DERIVED_FROM_PRICE.search(diff.key) and _shift_explains(diff, shift, diffs):
+                diff.kind = "复权漂移"
     if factor is not None:
         note = (
             f"复权基准变化 ratio≈{factor:.4f}"
@@ -1122,6 +1141,138 @@ def _adjustment_drift(diffs: list[LineDiff]) -> float | None:
     if (max(ratios) - min(ratios)) / abs(average) > 0.02:
         return None
     return average
+
+
+#: 现金分红把前复权整段**平移**一个固定金额，不是按比例缩放：同一只股票在不同
+#: 价位的交易日，前复权与不复权之差都是同一个数（差值不随价格变）。等比缩放会让
+#: 差值随价格变大，所以两种形状可以区分。只认比例的实现会把这种价格行归进
+#: "复权漂移"，而由此派生的涨跌幅、振幅超出末位容差，被当成真漂移报出来。
+#:
+#: 收敛条件比比例那一条严：位移必须逐行相等（1 分钱以内）。上限 25% 是为了挡住
+#: "价格被整体改了一截"的真错误——一次除息不会拿走四分之一以上的股价。
+_SHIFT_SLACK = 0.011
+_SHIFT_MAX_FRACTION = 0.25
+
+
+def _additive_drift(diffs: list[LineDiff]) -> float | None:
+    """价格整段平移了同一个金额。返回那个金额（一般为负，除息使历史价下移）。"""
+    shifts: list[float] = []
+    prices: list[float] = []
+    for diff in diffs:
+        if diff.kind != "值变化" or not _PRICE_KEY.search(diff.key):
+            continue
+        old_numbers = _NUMBER.findall(diff.old.replace(",", ""))
+        new_numbers = _NUMBER.findall(diff.new.replace(",", ""))
+        if len(old_numbers) != len(new_numbers):
+            return None
+        for old_text, new_text in zip(old_numbers, new_numbers):
+            old_value, new_value = float(old_text), float(new_text)
+            if abs(old_value) < 1e-9:
+                continue
+            shifts.append(new_value - old_value)
+            prices.append(old_value)
+    if len(shifts) < 6:
+        return None
+    average = sum(shifts) / len(shifts)
+    if abs(average) < 0.005:            # 不足半分钱：不是平移，可能只是末位抖动
+        return None
+    if max(shifts) - min(shifts) > _SHIFT_SLACK:
+        return None
+    # 位移占单行价格的比例过大时，更像价格整体被改错，不像一次除息。
+    if any(abs(shift) / abs(price) > _SHIFT_MAX_FRACTION
+           for shift, price in zip(shifts, prices)):
+        return None
+    return average
+
+
+
+#: 一次除息对派生比值的容差（百分点）。位移已知之后，涨跌幅和振幅都能由价格段
+#: 精确重算，报出的新值应当落在预测值附近；末位四舍五入大约是 0.005。
+_SHIFT_DERIVED_TOLERANCE = 0.02
+
+#: 派生比值 → 它用到的价格行。涨跌幅除以基期收盘价，振幅除以区间均价。
+_DERIVED_PRICE_LABEL = {"涨跌幅": "当日", "振幅": "均值"}
+
+
+def _price_old_values(diffs: list[LineDiff], shift: float) -> dict[str, float]:
+    """价格段每行的**旧**水平（键为 ``当日`` / ``5日`` / ``20日`` …）。
+
+    只从 old 里取：新值一律等于旧值加同一个 shift，用它反推等于换个写法验证，
+    不独立。
+    """
+    values: dict[str, float] = {}
+    for diff in diffs:
+        if not _PRICE_KEY.search(diff.key):
+            continue
+        match = _NUMBER.findall(diff.old.replace(",", ""))
+        if not match:
+            continue
+        period = "当日" if "当日" in diff.key else next(
+            (f"{n}日" for n in _PERIODS if f"{n}日" in diff.key), ""
+        )
+        if period:
+            values.setdefault(period, float(match[0]))
+    return values
+
+
+_PERIODS = (240, 120, 60, 20, 5)
+
+
+def _period_of(key: str) -> str:
+    """从条目名里取周期。**从长到短匹配**：``120日振幅`` 里也含 ``20日``，
+    按 5/20/60/120/240 的顺序找会把它认成 20 日，用错分母。"""
+    if "当日" in key:
+        return "当日"
+    return next((f"{n}日" for n in _PERIODS if f"{n}日" in key), "")
+
+
+def _shift_explains(diff: LineDiff, shift: float, diffs: list[LineDiff]) -> bool:
+    """这条派生比值的变化，是不是"整段价格平移 shift 元"必然造成的。
+
+    不做成"价格漂了就跟着折叠"：那样一个真错位的比值会搭着顺风车过去。两个恒等式
+    都由价格段反推，和报出的新值比：
+
+    - 涨跌幅：基期收盘价 ``C_old/(1+r_old)`` 也应平移 shift，于是
+      ``r_new = (C_old + shift) / (C_old/(1 + r_old) + shift) - 1``。
+    - 振幅：区间最高-最低在整段平移下不变，只有分母（均价）跟着平移，
+      于是 ``A_new = A_old * mean_old / (mean_old + shift)``。
+
+    对不上就返回 False，让这一行照常报成漂移。
+    """
+    if not (_DERIVED_FROM_PRICE.search(diff.key)):
+        return False
+    section = diff.key.split(" › ")[0]
+    period = _period_of(diff.key)
+    if not period:
+        return False
+    old_numbers = _NUMBER.findall(diff.old.replace(",", ""))
+    new_numbers = _NUMBER.findall(diff.new.replace(",", ""))
+    if len(old_numbers) != 1 or len(new_numbers) != 1:
+        return False
+    old_value, new_value = float(old_numbers[0]), float(new_numbers[0])
+    prices = _price_old_values(diffs, shift)
+    if section == "涨跌幅":
+        # 累计涨跌幅的分子永远是**当日**收盘价，分母是 p 日前的收盘价——后者不在
+        # 价格段里，但由 ``C/(1+r_old)`` 反推得到。p 日均价不是这个分母，别混用。
+        level = prices.get("当日")
+        if level is None:
+            return False
+        if abs(1 + old_value / 100) < 1e-9:
+            return False
+        base_old = level / (1 + old_value / 100)
+        if base_old + shift == 0:
+            return False
+        predicted = ((level + shift) / (base_old + shift) - 1) * 100
+    elif section == "振幅":
+        # 振幅 =（区间最高-最低）/ 区间均价。整段平移时分子不变，只有分母动，
+        # 而 p 日均价正是那里的分母。
+        level = prices.get(period)
+        if level is None or level + shift == 0:
+            return False
+        predicted = old_value * level / (level + shift)
+    else:
+        return False
+    return abs(predicted - new_value) <= _SHIFT_DERIVED_TOLERANCE
 
 
 def _drift_note(diffs: list[LineDiff]) -> str:

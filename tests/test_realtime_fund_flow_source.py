@@ -57,6 +57,20 @@ def test_the_last_minute_row_is_the_running_total(monkeypatch):
     assert [k for k, _ in flow.rows()] == ["主力", "超大单", "大单", "中单", "小单"]
 
 
+@pytest.mark.parametrize("source", ["eastmoney_delay", "eastmoney"])
+def test_unclosed_tail_does_not_hide_latest_closed_minute(monkeypatch, source):
+    payload = {**PAYLOAD, "data": {**PAYLOAD["data"], "klines": [
+        LAST, "2026-09-07 10:17,290000000,-450000000,160000000,-520000000,810000000",
+    ]}}
+    monkeypatch.setattr(type(pf.get(source)), "_get_minutes", _serve(payload))
+
+    flow = rt.resolve_stage(source, REQUEST, day=datetime.date(2026, 9, 7))
+
+    assert flow is not None
+    assert flow.time == "2026-09-07 10:16"
+    assert flow.main_net == 278061749.0
+
+
 @pytest.mark.parametrize("payload", [None, {}, {"data": None}, {"data": {"klines": []}},
                                      {"data": {"klines": ["2026-09-07 09:31,1,2"]}}])
 def test_no_minute_rows_is_none(monkeypatch, payload):

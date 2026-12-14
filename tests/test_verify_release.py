@@ -285,6 +285,46 @@ class TestAdjustmentDrift:
         diff = verify.compare_documents(old, new, "x")
         assert [d.kind for d in diff.hard] == ["值变化"]
 
+    def test_a_cash_dividend_shifts_every_price_by_one_amount(self):
+        """现金分红把前复权整段**平移**一个固定金额，而不是按比例缩放。
+
+        同一只股票在不同价位的交易日，前复权与不复权之差是同一个数；等比缩放不会
+        这样。旧实现只认等比，于是价格那一行虽被 `_drift_note` 兜住，由此派生的
+        涨跌幅却落在末位容差之外，被当成真漂移。
+        """
+        rows = [132.960, 121.420, 107.807, 87.886, 81.867, 72.109]
+        old = "\n".join(["## 价格"] + [
+            f"- {label}: {value:.3f}" for label, value in
+            zip(["- 当日", "- 5日均价", "- 20日均价", "- 60日均价", "- 120日均价", "- 240日均价"], rows)
+        ]) + "\n## 涨跌幅\n- 20日累计: 35.81%\n"
+        shifted = "\n".join(["## 价格"] + [
+            f"- {label}: {value - 0.5:.3f}" for label, value in
+            zip(["- 当日", "- 5日均价", "- 20日均价", "- 60日均价", "- 120日均价", "- 240日均价"], rows)
+        ]) + "\n## 涨跌幅\n- 20日累计: 36.00%\n"
+
+        diff = verify.compare_documents(old, shifted, "SZ300373")
+
+        assert "复权基准变化" in diff.drift_note
+        assert "除息" in diff.drift_note
+        assert diff.hard == []
+
+    def test_a_uniform_shift_that_is_not_a_round_dividend_still_surfaces(self):
+        """位移量逐行不一致的，不能当除息放过去——那也可能是一次真错误。"""
+        labels = ["- 当日", "- 5日均价", "- 20日均价", "- 60日均价", "- 120日均价", "- 240日均价"]
+        rows = [132.960, 121.420, 107.807, 87.886, 81.867, 72.109]
+        old = "\n".join(["## 价格"] + [
+            f"- {label}: {value:.3f}" for label, value in zip(labels, rows)
+        ]) + "\n"
+        # 位移量相差上百倍：既不成比例，也不是一次除息能造成的形状。
+        new = "\n".join(["## 价格"] + [
+            f"- {label}: {value - shift:.3f}" for label, value, shift in
+            zip(labels, rows, [0.0, 20.0, 40.0, 60.0, 80.0, 100.0])
+        ]) + "\n"
+
+        diff = verify.compare_documents(old, new, "x")
+        assert diff.drift_note == ""
+        assert len(diff.hard) == 5
+
 
 class TestScore:
     def test_the_overall_score_is_the_weakest_link(self):

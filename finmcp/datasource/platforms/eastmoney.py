@@ -34,9 +34,9 @@ from typing import Optional
 
 from ...config import MARKET_MAP_BUDGET_SECONDS
 from .. import platform as pf
-from ... import request_control
+from ... import market_session, request_control
 from ..fund_flow_source import FundFlowHistory, inconsistent_amounts
-from ..realtime_fund_flow_source import MINUTE_STAGE_TIMEOUT_SECONDS, RealtimeFundFlow
+from ..realtime_fund_flow_source import MINUTE_STAGE_TIMEOUT_SECONDS, RealtimeFundFlow, is_usable
 from ..market_map_source import MarketMap, MarketMapStock
 from ..sector_fund_flow import SectorFlow, SectorFundFlowBoard
 
@@ -211,20 +211,28 @@ def _minute_realtime_flow(source: str, fetch_minutes, request) -> Optional[Realt
     klines = data.get("klines") or []
     if not klines:
         return None
-    parts = str(klines[-1]).split(",")
-    if len(parts) < 6:
-        return None
-    try:
-        main, small, medium, large, xlarge = (float(x) for x in parts[1:6])
-    except ValueError:
-        return None
-    if not request.is_index and inconsistent_amounts(main, xlarge, large, medium, small):
-        logger.warning("实时分钟线金额口径异常 source=%s secid=%s", source, request.secid)
-        return None
-    return RealtimeFundFlow(
-        time=parts[0], main_net=main, xl_net=xlarge, l_net=large, m_net=medium, s_net=small,
-        name=str(data.get("name") or ""), source=source,
-    )
+    now = market_session.now_shanghai()
+    # 东财会提前返回尚未收口的尾行。按时间倒序找最近的有效累计值，
+    # 不能因为尾行不可用就丢掉同一响应里的已收口数据。
+    for row in reversed(klines):
+        parts = str(row).split(",")
+        if len(parts) < 6:
+            continue
+        try:
+            main, small, medium, large, xlarge = (float(x) for x in parts[1:6])
+        except ValueError:
+            continue
+        if not request.is_index and inconsistent_amounts(main, xlarge, large, medium, small):
+            logger.warning("实时分钟线金额口径异常 source=%s secid=%s", source, request.secid)
+            continue
+        flow = RealtimeFundFlow(
+            time=parts[0], main_net=main, xl_net=xlarge, l_net=large, m_net=medium, s_net=small,
+            name=str(data.get("name") or ""), source=source,
+        )
+        if is_usable(flow, None, now=now):
+            return flow
+    logger.info("实时分钟线无有效已收口行 source=%s secid=%s", source, request.secid)
+    return None
 
 
 class EastmoneyPlatform(pf.Platform):
