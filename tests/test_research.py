@@ -1021,9 +1021,14 @@ class TestSelectFundFlowRowForQueryDate:
         当日那五行靠"先清除、再精确选行"兜住"没有这天就没有数"。任何一半被单独
         "优化"掉，表现都是一份开头写着 08-30、资金流却是 08-27 的报告。
         """
-        history = fund_flow_source.FundFlowHistory(
-            frame=pd.DataFrame({"日期": ["2026-08-26", "2026-08-27"]}), complete=True)
+        # 完整历史可以停链；只有日期而缺资金流字段的表仍应继续补齐。
+        dates = ["2026-08-26", "2026-08-27"]
+        frame = pd.DataFrame({"日期": dates})
+        history = fund_flow_source.FundFlowHistory(frame=frame, complete=True)
         need = fund_flow_source.FundFlowNeed(history_rows=60, pinned_date="2026-08-30")
+        assert not fund_flow_source.satisfies(history, need)
+        for column in fund_flow_source.FUND_FLOW_COLUMNS[1:]:
+            frame[column] = 0.0
         assert fund_flow_source.satisfies(history, need) is True     # 停链，省一次网关
         data = {"QUERY_DATE": "2026-08-30", "IS_HISTORICAL_QUERY": True,
                 "_DS_FUND_FLOW": self._history(),

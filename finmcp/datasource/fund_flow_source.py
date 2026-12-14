@@ -455,12 +455,11 @@ def required_window(history: FundFlowHistory, need: FundFlowNeed):
                 pinned = datetime.date.fromisoformat(need.pinned_date)
             except ValueError:
                 return None
-            if history.complete and (
-                (not need.observed_history_rows and need.pinned_date < dates.min())
-                or not market_session._is_trading_day(pinned)
-            ):
+            if history.complete and not need.observed_history_rows and need.pinned_date < dates.min():
                 return frame.iloc[:0]
-            return None
+            # 休市日只免当天精确命中；截止日前的历史仍须满足行数和字段要求。
+            if not history.complete or market_session._is_trading_day(pinned):
+                return None
         frame = frame[dates <= need.pinned_date]
     if len(frame) < need.observed_history_rows:
         return None

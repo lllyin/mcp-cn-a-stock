@@ -597,6 +597,24 @@ class TestSatisfies:
         need = ffs.FundFlowNeed(history_rows=60, pinned_date="2026-06-21")
         assert ffs.satisfies(_history(5, complete=True), need)
 
+    def test_weekend_still_requires_observed_history(self, monkeypatch):
+        from finmcp import market_session
+
+        monkeypatch.setattr(market_session, "_is_trading_day", lambda _: False)
+        need = ffs.FundFlowNeed(history_rows=15, pinned_date="2026-12-12", observed_history_rows=15)
+        friday = _history(1, complete=True, dates=["2026-12-11"])
+        assert not ffs.satisfies(friday, need)
+
+    def test_weekend_checks_fields_before_cutoff(self, monkeypatch):
+        from finmcp import market_session
+
+        monkeypatch.setattr(market_session, "_is_trading_day", lambda _: False)
+        need = ffs.FundFlowNeed(history_rows=2, pinned_date="2026-12-12", observed_history_rows=2)
+        history = _history(3, complete=True, dates=["2026-12-10", "2026-12-11", "2026-12-14"])
+        assert ffs.satisfies(history, need)
+        history.frame.loc[0, "主力净流入-净额"] = float("nan")
+        assert not ffs.satisfies(history, need)
+
     def test_brief_realtime_stops_at_a_partial_frame(self):
         """实时 brief 的需求是"有一行"：delay 的当日行就满足，不碰链尾付费级。"""
         need = ffs.FundFlowNeed(history_rows=0)
