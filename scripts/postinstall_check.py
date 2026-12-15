@@ -14,6 +14,9 @@
 这个脚本要在**装完、起服务之前**跑。它断言的两件事都是"错数据"的前置条件，
 不是"少数据"：名单空了会取错标的，代码表空了会认错名字。
 
+有动态版本的分支（``pyproject.toml`` 用 ``dynamic = ["version"]``）还会核对
+已安装包的 ``__version__`` 与当前 checkout 的提交版本一致，防止切分支后仍跑旧包。
+
 怎么跑
 ------
 必须用 ``python scripts/postinstall_check.py``（脚本文件形式），且 CWD 是仓库根：
@@ -27,7 +30,39 @@
 """
 
 import importlib
+import runpy
 import sys
+import tomllib
+from pathlib import Path
+
+
+def version_mismatch(installed: str, expected: str | None) -> str | None:
+    """Return a description when the installed version differs from expected."""
+    if expected is None:
+        return None
+    if installed == expected:
+        return None
+    return f"已安装 {installed}，当前 checkout 需要 {expected}"
+
+
+def _expected_version(root: Path) -> str | None:
+    """Version required by a checkout with dynamic package version, else None."""
+    pyproject = root / "pyproject.toml"
+    try:
+        with pyproject.open("rb") as handle:
+            project = tomllib.load(handle).get("project", {})
+    except OSError:
+        return None
+    if "version" not in project.get("dynamic", []):
+        return None
+    version_file = root / "finmcp" / "version.py"
+    if not version_file.exists():
+        return None
+    namespace = runpy.run_path(str(version_file))
+    resolver = namespace.get("resolve_version")
+    if resolver is None:
+        return None
+    return resolver(root)
 
 
 def main() -> int:
@@ -58,6 +93,20 @@ def main() -> int:
         )
     if not codes:
         problems.append("代码表为空——confs/markets.json 没跟着装过去，标的名字会全空")
+
+    root = Path(__file__).resolve().parents[1]
+    installed_version = getattr(pkg, "__version__", None)
+    expected_version = _expected_version(root)
+    if installed_version is not None:
+        print(f"  版本       {installed_version}")
+    mismatch = None if installed_version is None else version_mismatch(
+        str(installed_version), expected_version
+    )
+    if mismatch:
+        problems.append(
+            f"安装版本与当前代码不一致：{mismatch}。"
+            "包管理器可能复用了旧构建，请用 ./install.sh 重新安装"
+        )
 
     for problem in problems:
         print(f"  ❌ {problem}")

@@ -23,10 +23,15 @@ done
 
 echo "=== 1/2 安装 Python 依赖 ==="
 if command -v uv > /dev/null 2>&1; then
+    # uv keys installed local projects by package metadata. With the same
+    # version across commits it can skip rebuilding after site-packages was
+    # cleaned, leaving an older commit in place. The version now includes the
+    # commit, and forcing the local package rebuild also covers repeated
+    # installs of the same commit.
     if [ "$WITH_DEV" = "1" ]; then
-        uv sync --no-editable --extra dev
+        uv sync --no-editable --reinstall-package cn-stock-mcp --extra dev
     else
-        uv sync --no-editable
+        uv sync --no-editable --reinstall-package cn-stock-mcp
     fi
 else
     # 没有 uv 就用标准 venv + pip，装出来的结果一样，只是慢一些。
