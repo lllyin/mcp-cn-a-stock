@@ -1,6 +1,7 @@
 """Outbound HTTP channel mode resolution and installation tests."""
 
 import os
+import sys
 
 import builtins
 import importlib
@@ -136,6 +137,24 @@ def test_proxy_enabled_string_false_values_keep_local_channel(value):
 
 
 # --- installation ----------------------------------------------------------
+
+
+def test_proxy_installation_arms_gateway_auth_logging(monkeypatch):
+    """通道层安装第三方插件时也要挂上凭据签发日志，不能只靠显式 transport 兜底。"""
+    fake = types.SimpleNamespace(
+        __version__="0.5.0",
+        install_patch=lambda *args, **kwargs: calls.append((args, kwargs)),
+        _auth_session=types.SimpleNamespace(get=lambda *a, **k: None),
+    )
+    calls, armed = [], []
+    monkeypatch.setitem(sys.modules, "akshare_proxy_patch", fake)
+    monkeypatch.setattr(
+        gateway, "install_gateway_auth_logging",
+        lambda plugin: armed.append(plugin) or True,
+    )
+    channel._install_proxy("gateway.example", "token", 30)
+    assert armed == [fake]
+    assert calls and calls[0][1]["auth_token"] == "token"
 
 
 def test_direct_mode_leaves_requests_untouched():

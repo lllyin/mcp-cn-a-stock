@@ -64,6 +64,93 @@ class GatewayTransport(Protocol):
         """作废这一份凭据（出口被拒/连不上）。只作废这一代，不碰别代。"""
 
 
+_AUTH_LOG_MARKER = "_finmcp_gateway_auth_logging"
+_AUTH_LOG_LOCK = threading.Lock()
+
+
+def install_gateway_auth_logging(plugin=None) -> bool:
+    """在插件真正请求认证接口的边界记录一次签发结果。
+
+    插件的 ``get_auth_config_with_cache`` 先在 28s 内存缓存里命中；只有缓存
+    失效才会调用 ``_auth_session.get``。在认证 session 上包装 ``get`` 才能
+    区分“复用已有凭据”和“向网关申请了新凭据”，且不会改变请求参数、返回值
+    或异常。日志只写结果、状态码和耗时，不写 token、代理地址、Cookie、UA
+    或响应正文。
+    """
+    if plugin is None:
+        try:
+            import akshare_proxy_patch as plugin
+        except Exception:  # noqa: BLE001 - 插件不在时没有可观察的认证边界
+            return False
+    session = getattr(plugin, "_auth_session", None)
+    if session is None:
+        return False
+    with _AUTH_LOG_LOCK:
+        original = getattr(session, "get", None)
+        if original is None:
+            return False
+        if (getattr(original, _AUTH_LOG_MARKER, False)
+                or getattr(session, _AUTH_LOG_MARKER, False)):
+            return True
+
+        def logged_get(*args, **kwargs):
+            started = time.perf_counter()
+            try:
+                response = original(*args, **kwargs)
+            except Exception as exc:
+                _log_gateway_auth_issue(
+                    "failure", started, error=type(exc).__name__,
+                    status=getattr(exc, "status_code", None),
+                )
+                raise
+            status = getattr(response, "status_code", None)
+            try:
+                data = response.json()
+                issued = isinstance(data, dict) and bool(data.get("ua"))
+            except Exception as exc:
+                _log_gateway_auth_issue(
+                    "failure", started, status=status, error=type(exc).__name__,
+                )
+                return response
+            if issued:
+                _log_gateway_auth_issue("success", started, status=status)
+            else:
+                _log_gateway_auth_issue("failure", started, status=status)
+            return response
+
+        setattr(logged_get, _AUTH_LOG_MARKER, True)
+        try:
+            session.get = logged_get
+        except Exception:  # noqa: BLE001 - 不能因为观测打断插件
+            return False
+        try:
+            setattr(session, _AUTH_LOG_MARKER, True)
+        except Exception:  # noqa: BLE001
+            pass
+    return True
+
+
+def _log_gateway_auth_issue(result: str, started: float, *, status=None, error=None) -> None:
+    try:
+        elapsed = max(0.0, time.perf_counter() - started)
+        request_id, tool, symbol = log_context()
+        parts = [
+            f"result={result}", f"elapsed={elapsed:.3f}s",
+            f"request_id={request_id}", f"tool={tool}", f"symbol={symbol}",
+        ]
+        if status is not None:
+            parts.append(f"status={status}")
+        if error:
+            parts.append(f"error={error}")
+        logger.log(
+            logging.INFO if result == "success" else logging.WARNING,
+            "gateway_auth_issued transport=akshare_proxy_patch %s",
+            " ".join(parts),
+        )
+    except Exception:  # noqa: BLE001 - 日志失败不能影响认证
+        pass
+
+
 class AkshareProxyTransport:
     """akshare-proxy-patch 的认证接口。
 
@@ -88,6 +175,7 @@ class AkshareProxyTransport:
     def authenticate(self) -> Optional[GatewayAuth]:
         import akshare_proxy_patch
 
+        install_gateway_auth_logging(akshare_proxy_patch)
         data = akshare_proxy_patch.get_auth_config_with_cache(self._auth_url, self._token)
         if not data or not data.get("proxy"):
             return None

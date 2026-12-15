@@ -7,6 +7,8 @@
 - 失败只作废这一代凭据，不碰别代
 """
 
+import logging
+import sys
 import threading
 import time
 import types
@@ -511,3 +513,152 @@ def _reset_client():
     gateway.reset_gateway_client()
     yield
     gateway.reset_gateway_client()
+
+
+class _FakeAuthResponse:
+    def __init__(self, payload, status_code=200, json_error=None):
+        self.payload = payload
+        self.status_code = status_code
+        self._json_error = json_error
+
+    def json(self):
+        if self._json_error is not None:
+            raise self._json_error
+        return self.payload
+
+
+class _FakeAuthSession:
+    def __init__(self, response=None, error=None):
+        self.response = response
+        self.error = error
+        self.get_calls = []
+
+    def get(self, *args, **kwargs):
+        self.get_calls.append((args, kwargs))
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def _fake_proxy_plugin(response=None, error=None):
+    session = _FakeAuthSession(response=response, error=error)
+    cache = types.SimpleNamespace(data=None, expire_at=0.0, ttl=28, lock=threading.Lock())
+    plugin = types.SimpleNamespace(
+        __version__="0.5.0",
+        _auth_session=session,
+        _cache=cache,
+    )
+
+    def get_auth_config_with_cache(auth_url, auth_token):
+        if cache.data is not None:
+            return cache.data
+        data = session.get(
+            auth_url,
+            params={"token": auth_token, "version": plugin.__version__},
+            timeout=(1.5, 3),
+        ).json()
+        if data.get("ua"):
+            cache.data = data
+            return data
+        return cache.data
+
+    plugin.get_auth_config_with_cache = get_auth_config_with_cache
+    return plugin
+
+
+class TestGatewayAuthIssuanceLogging:
+    """新凭据签发要可计数，且日志不能带出令牌或凭据。"""
+
+    def test_issued_credential_is_logged_once_when_plugin_cache_is_reused(
+        self, monkeypatch, caplog,
+    ):
+        payload = {
+            "proxy": "http://proxy-a:1",
+            "cookie": "nid18=secret-cookie",
+            "ua": "secret-ua",
+        }
+        plugin = _fake_proxy_plugin(_FakeAuthResponse(payload))
+        monkeypatch.setitem(sys.modules, "akshare_proxy_patch", plugin)
+
+        transport = gateway.AkshareProxyTransport("gateway.invalid", "secret-token")
+        with caplog.at_level(logging.INFO, logger="finmcp"):
+            first = transport.authenticate()
+            second = transport.authenticate()
+
+        assert first == second == GatewayAuth(
+            "http://proxy-a:1", "nid18=secret-cookie", "secret-ua")
+        assert len(plugin._auth_session.get_calls) == 1
+        messages = [r.getMessage() for r in caplog.records]
+        issued = [m for m in messages if "gateway_auth_issued" in m
+                  and "result=success" in m]
+        assert len(issued) == 1
+        joined = "\n".join(messages)
+        for secret in (
+            "secret-token", "secret-cookie", "secret-ua",
+            "proxy-a:1", "gateway.invalid", "/api/akshare-auth",
+        ):
+            assert secret not in joined
+
+    def test_failed_issue_logs_result_without_leaking_body(
+        self, monkeypatch, caplog,
+    ):
+        plugin = _fake_proxy_plugin(
+            _FakeAuthResponse({"error_msg": "secret-denial-detail"}, status_code=403)
+        )
+        monkeypatch.setitem(sys.modules, "akshare_proxy_patch", plugin)
+
+        transport = gateway.AkshareProxyTransport("gateway.invalid", "secret-token")
+        with caplog.at_level(logging.INFO, logger="finmcp"):
+            assert transport.authenticate() is None
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any("gateway_auth_issued" in m and "result=success" in m for m in messages)
+        failed = [m for m in messages if "gateway_auth_issued" in m
+                  and "result=failure" in m]
+        assert len(failed) == 1
+        assert "status=403" in failed[0]
+        joined = "\n".join(messages)
+        assert "secret-denial-detail" not in joined
+        assert "secret-token" not in joined
+
+    def test_auth_request_exception_logs_failure_and_propagates_unchanged(
+        self, monkeypatch, caplog,
+    ):
+        error = RuntimeError("token=secret-token in url")
+        plugin = _fake_proxy_plugin(error=error)
+        monkeypatch.setitem(sys.modules, "akshare_proxy_patch", plugin)
+
+        transport = gateway.AkshareProxyTransport("gateway.invalid", "secret-token")
+        with caplog.at_level(logging.INFO, logger="finmcp"):
+            with pytest.raises(RuntimeError) as raised:
+                transport.authenticate()
+
+        assert raised.value is error
+        messages = [r.getMessage() for r in caplog.records]
+        assert not any("gateway_auth_issued" in m and "result=success" in m for m in messages)
+        assert sum("gateway_auth_issued" in m and "result=failure" in m for m in messages) == 1
+        assert "secret-token" not in "\n".join(messages)
+
+    def test_hook_installation_is_idempotent_and_preserves_request(
+        self, caplog,
+    ):
+        payload = {"proxy": "http://proxy-a:1", "cookie": "", "ua": "ua-1"}
+        plugin = _fake_proxy_plugin(_FakeAuthResponse(payload))
+        session = plugin._auth_session
+
+        assert gateway.install_gateway_auth_logging(plugin) is True
+        assert gateway.install_gateway_auth_logging(plugin) is True
+        with caplog.at_level(logging.INFO, logger="finmcp"):
+            response = session.get(
+                "http://gateway.invalid:47001/api/akshare-auth",
+                params={"token": "secret-token"},
+                timeout=(1.5, 3),
+            )
+
+        assert response is session.response
+        assert session.get_calls == [(
+            ("http://gateway.invalid:47001/api/akshare-auth",),
+            {"params": {"token": "secret-token"}, "timeout": (1.5, 3)},
+        )]
+        messages = [r.getMessage() for r in caplog.records]
+        assert sum("gateway_auth_issued" in m and "result=success" in m for m in messages) == 1

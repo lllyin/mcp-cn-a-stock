@@ -834,7 +834,9 @@ def _install_impersonate(
 def _install_proxy(gateway, token, retry: int) -> None:
     """Install akshare-proxy-patch with its own hook list."""
     import akshare_proxy_patch
+    from .gateway import install_gateway_auth_logging
 
+    install_gateway_auth_logging(akshare_proxy_patch)
     akshare_proxy_patch.install_patch(
         gateway,
         auth_token=token,
