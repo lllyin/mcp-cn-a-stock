@@ -1189,6 +1189,8 @@ def _cached_page(
     if require_history and not page.history:
         return None
     if require_today and not page.has_today:
+        logger.debug("资金流向页面不复用 key=%s reason=%s", key,
+                     "history-only" if page.history else "today-not-ready")
         return None
     return page
 

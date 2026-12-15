@@ -245,9 +245,9 @@ class TestEastmoneyProvider:
 
         module = type("M", (), {"stock": type("S", (), {
             "get_base_info": staticmethod(make(base_info)),
-            "get_quote_snapshot": staticmethod(make(snapshot)),
         })()})()
         monkeypatch.setitem(sys.modules, "efinance", module)
+        monkeypatch.setattr(bi, "_fetch_quote_snapshot", make(snapshot))
 
     def test_a_raising_base_info_does_not_discard_the_snapshot(self, monkeypatch):
         """改动前的行为：base_info 抛异常，外层 except 把 snapshot 也丢了。
@@ -267,6 +267,71 @@ class TestEastmoneyProvider:
         assert info.name == "贵州茅台" and info.last == 1330.0
         assert info.total_market_cap is None      # 市值只在 base_info 里，确实没有
         assert not info.has_valuation             # 所以要继续问下一个源
+
+    def test_snapshot_has_transport_timeout_and_keeps_base_fields(self, monkeypatch):
+        import efinance as ef
+        import pandas as pd
+        import requests
+        from types import SimpleNamespace
+
+        monkeypatch.setattr(ef.stock, 'get_base_info', lambda _: pd.Series({
+            '股票名称': '贵州茅台', '总市值': 1000.0,
+        }))
+        sent = []
+
+        def snapshot(url, **kwargs):
+            sent.append(kwargs.get('timeout'))
+            return SimpleNamespace(text='callback({"fivequote":{"sale1":1},'
+                                        '"realtimequote":{"currentPrice":"10.5"}})')
+
+        monkeypatch.setattr(requests, 'get', snapshot)
+        result = bi.EastmoneyBasicInfoProvider().fetch('600519', 'SH600519')
+        assert len(sent) == 1 and sent[0] is not None
+        assert result.last == 10.5 and result.total_market_cap == 1000.0
+
+    def test_snapshot_timeout_keeps_market_caps_and_fills_price_from_next_source(
+        self, clean_registry, monkeypatch,
+    ):
+        import efinance as ef
+        import pandas as pd
+        import requests
+
+        monkeypatch.setattr(ef.stock, "get_base_info", lambda _: pd.Series({
+            "股票名称": "贵州茅台", "总市值": 1000.0, "流通市值": 800.0,
+        }))
+        sends = []
+
+        def snapshot(*_, timeout, **kwargs):
+            sends.append(timeout)
+            raise requests.exceptions.ReadTimeout()
+
+        monkeypatch.setattr(requests, "get", snapshot)
+        bi.register(bi.EastmoneyBasicInfoProvider())
+        bi.register(_Provider("tencent", _info("tencent", last=10.5, total_market_cap=999)))
+        info = bi.resolve("600519", "SH600519", order=("eastmoney", "tencent"))
+        assert info is not None
+        assert info.last == 10.5 and info.total_market_cap == 1000.0
+        assert len(sends) == 3
+
+    def test_cancelled_base_does_not_start_snapshot(self, monkeypatch):
+        import threading
+        import efinance as ef
+        import requests
+        from finmcp import request_control
+
+        event = threading.Event()
+        sent = []
+
+        def base(_):
+            event.set()
+            return None
+
+        monkeypatch.setattr(ef.stock, 'get_base_info', base)
+        monkeypatch.setattr(requests, 'get', lambda *a, **kw: sent.append(a))
+        with request_control.budget_scope(30, cancel_event=event):
+            with pytest.raises(request_control.RequestCancelled):
+                bi.EastmoneyBasicInfoProvider().fetch('600519', 'SH600519')
+        assert not sent
 
     def test_both_calls_failing_returns_none(self, monkeypatch):
         self._install(monkeypatch, ValueError("x"), ValueError("y"))

@@ -7,6 +7,8 @@
 import json
 import logging
 import time
+from datetime import date
+from functools import lru_cache
 from typing import Dict, List, Optional
 
 import numpy as np
@@ -38,6 +40,35 @@ def get_stock_sector() -> Dict[str, List[str]]:
             logger.error(f"板块配置文件解析失败: {e}")
             STOCK_SECTOR = {}
     return STOCK_SECTOR if STOCK_SECTOR is not None else {}
+
+
+@lru_cache(maxsize=1)
+def _disclosed_industries() -> dict:
+    try:
+        with open(conf_path("disclosed_industries.json"), encoding="utf-8") as f:
+            records = json.load(f)
+        if isinstance(records, dict):
+            return records
+        logger.warning("公告行业配置不是按证券代码索引的对象")
+    except (OSError, ValueError) as exc:
+        logger.warning("公告行业配置不可用: %s", type(exc).__name__)
+    return {}
+
+
+def disclosed_industry(symbol: str, as_of: date) -> str:
+    """Only supply a dated, attributed industry; never infer concept memberships."""
+    entry = _disclosed_industries().get(symbol)
+    if entry is None:
+        return ""
+    try:
+        effective = date.fromisoformat(entry["effective_from"])
+        classification, industry, source = (entry[k] for k in ("classification", "industry", "source"))
+        if not all(isinstance(value, str) and value.strip() for value in (classification, industry, source)):
+            raise ValueError("incomplete industry classification")
+    except (KeyError, TypeError, ValueError):
+        logger.warning("公告行业条目不完整 symbol=%s", symbol)
+        return ""
+    return f"行业（{classification}）：{industry}" if as_of >= effective else ""
 
 
 async def load_data_msd(

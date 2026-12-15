@@ -16,7 +16,7 @@ import numpy as np
 import talib
 from numpy import ndarray
 
-from .datafeed import load_data_msd
+from .datafeed import disclosed_industry, load_data_msd
 from .config import ALL_INDICES
 from .datasource.base import FetchRequirements
 from .datasource import finance_source, trading_calendar
@@ -349,6 +349,8 @@ def build_basic_data(fp: TextIO, symbol: str, data: Dict[str, ndarray]) -> None:
     print(f"- 股票代码: {symbol}", file=fp)
     print(f"- 股票名称: {name}", file=fp)
     print(f"- 数据日期: {data_date.strftime('%Y-%m-%d')}", file=fp)
+    if not sector and is_stock(symbol):
+        sector = disclosed_industry(symbol, data_date.date())
     if sector:
         print(f"- 行业概念: {sector}", file=fp)
     
@@ -388,10 +390,11 @@ def build_basic_data(fp: TextIO, symbol: str, data: Dict[str, ndarray]) -> None:
             if net_profit != 0:
                 print(f"- 市盈率(静): {total_amount / net_profit:.2f}", file=fp)
             
-            # 动态市盈率 (优先使用数据源直接提供的)
-            pe_ttm_arr = data.get("PE_TTM", np.array([]))
-            if len(pe_ttm_arr) > 0 and pe_ttm_arr[-1] > 0:
-                print(f"- 市盈率(动): {pe_ttm_arr[-1]:.2f}", file=fp)
+        # 动态市盈率由行情源直接提供，不依赖静态市盈率的股本、价格或年度利润。
+        pe_ttm_arr = data.get("PE_TTM", np.array([]))
+        pe_ttm = pe_ttm_arr[-1] if len(pe_ttm_arr) else None
+        if pe_ttm is not None and np.isfinite(pe_ttm) and pe_ttm != 0:
+            print(f"- 市盈率(动): {pe_ttm:.2f}", file=fp)
         
         # 市净率。优先用数据源直接给的口径：总市值 / 最新报告期归母净资产，
         # 分子用最新总股本，与券商终端一致。回退式只能用每股净资产反推，隐含的

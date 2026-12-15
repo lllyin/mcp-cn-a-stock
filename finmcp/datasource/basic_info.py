@@ -64,11 +64,13 @@ SH600118 连查 8 次，7 次 10.63（本地回退）、1 次 10.64（东财 f16
 from __future__ import annotations
 
 import abc
+import json
 import logging
 from dataclasses import dataclass
 from typing import Optional
 
-from ..config import env
+from .. import request_control
+from ..config import EASTMONEY_FALLBACK_TIMEOUT_SECONDS, env
 from .intraday_quote import tencent_code
 
 logger = logging.getLogger("finmcp")
@@ -181,9 +183,8 @@ def resolve(
 ) -> Optional[BasicInfo]:
     """按顺序取第一个够用的结果，并把后面的源用来补前面缺的字段。
 
-    ``require_valuation`` 是这一层的关键：只拿到名称和最新价不算成功，否则东财的
-    snapshot 一通就直接返回，市值那一组永远轮不到腾讯去补。但"半个结果"也不能扔——
-    第一个源给了名称、第二个源给了市值，合起来才是完整的一份。
+    ``require_valuation`` 为真时需要最新价和两项市值；指数、ETF 只需要最新价。
+    快照没给最新价时，即使市值已经齐了，也继续回退；合并时保留先前源的值。
     """
     names = order if order is not None else configured_order()
     merged: Optional[BasicInfo] = None
@@ -199,9 +200,12 @@ def resolve(
         if info is None:
             continue
         merged = _merge(merged, info)
-        if not require_valuation or merged.has_valuation:
+        if merged.last is not None and (not require_valuation or merged.has_valuation):
             return merged
-        logger.debug("基本数据来源 %s 缺市值，继续下一个 symbol=%s", name, symbol)
+        logger.debug(
+            "基本数据来源 %s 缺必要字段，继续下一个 symbol=%s 最新价=%s 市值齐=%s",
+            name, symbol, merged.last is not None, merged.has_valuation,
+        )
     return merged
 
 
@@ -227,6 +231,39 @@ def _merge(base: Optional[BasicInfo], extra: BasicInfo) -> BasicInfo:
 # ── 东财 ────────────────────────────────────────────────────────
 
 
+def _fetch_quote_snapshot(query: str) -> dict | None:
+    """Read just the two snapshot fields used in reports with bounded sends."""
+    import requests
+
+    url = "https://hsmarketwg.eastmoney.com/api/SHSZQuoteSnapshot"
+    params = {"id": query, "callback": "jQuery183026310160411569883_1646052793441"}
+    limit = EASTMONEY_FALLBACK_TIMEOUT_SECONDS
+    # efinance 0.5.9 attempts this call three times on exceptions. Keep that
+    # opportunity, but never leave a connect/read without a transport timeout.
+    with request_control.budget_scope(3 * request_control.timeout_seconds(limit)) as budget:
+        for attempt in range(3):
+            remaining = budget.remaining()
+            try:
+                response = requests.get(url, params=params, timeout=min(limit, remaining / 2))
+                text = response.text
+                try:
+                    payload = json.loads(text[text.find("{"):text.rfind("}") + 1])
+                except (ValueError, TypeError):
+                    return None
+                if not payload.get("fivequote"):
+                    return None
+                quote = {**payload.pop("fivequote"), **payload.pop("realtimequote"), **payload}
+                price = quote.get("currentPrice")
+                return {"名称": quote.get("name"), "最新价": str(price).strip("%") if price is not None else None}
+            except request_control.BudgetExceeded:
+                raise
+            except Exception as exc:
+                logger.debug("基本行情快照失败 attempt=%d error=%s", attempt + 1, type(exc).__name__)
+                if attempt == 2:
+                    raise
+    return None
+
+
 class EastmoneyBasicInfoProvider(BasicInfoProvider):
     """efinance 的 base_info + quote_snapshot。
 
@@ -250,13 +287,13 @@ class EastmoneyBasicInfoProvider(BasicInfoProvider):
             # 部署上它每次都会发生，warning 会把日志刷满而不带来新信息。
             logger.debug("东财 base_info 不可用 %s: %s", query, e)
 
+        request_control.check_cancelled()
         snapshot = None
         try:
-            snapshot = ef.stock.get_quote_snapshot(query)
-            if snapshot is not None and snapshot.empty:
-                snapshot = None
+            snapshot = _fetch_quote_snapshot(query)
         except Exception as e:
-            logger.debug("东财 quote_snapshot 不可用 %s: %s", query, e)
+            logger.debug("东财 quote_snapshot 不可用 symbol=%s error=%s", symbol, type(e).__name__)
+        request_control.check_cancelled()
 
         if series is None and snapshot is None:
             return None

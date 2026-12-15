@@ -184,6 +184,32 @@ async def test_history_arriving_during_tab_close_gets_its_own_attempt(page_sourc
 
 
 @pytest.mark.asyncio
+async def test_history_only_page_does_not_replace_a_fresh_today_attempt(page_source, monkeypatch):
+    s = page_source
+    soup = BeautifulSoup(FULL, 'html.parser')
+    for cell in soup.find_all(attrs={'data-field': lambda field: field in TODAY_FIELDS}):
+        cell.string = '--'
+    history_only = parse_fund_flow_page(str(soup))
+    complete = parse_fund_flow_page(FULL)
+    attempts = iter((history_only, complete))
+
+    async def load(symbol, context, *, loads: int, satisfies, stats):
+        assert loads == 1
+        page = next(attempts)
+        stats.update(loads=1, refused={'today'} if not page.has_today else set())
+        return page
+
+    monkeypatch.setattr(ff, 'load_fund_flow_page', load)
+    history = await ff.fetch_page_shared('SZ300408', require_history=True)
+    assert not history.has_today and history.history_records() == complete.history_records()
+    assert await ff.fetch_page_shared('300408', require_history=True) is history
+    today = await ff.fetch_page_shared('300408', require_today=True, bypass_breaker=True)
+    assert today.has_complete_today
+    assert ff._page_to_realtime_dict('300408', today) == ff._page_to_realtime_dict('300408', complete)
+    assert next(attempts, None) is None
+
+
+@pytest.mark.asyncio
 async def test_today_fallback_still_loads_when_realtime_breaker_is_open(page_source, monkeypatch):
     s = page_source
     monkeypatch.setattr(ff._PAGE_BREAKER, 'should_skip', lambda: True)

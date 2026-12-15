@@ -83,7 +83,7 @@ _BASIC = (
     Dimension("股票代码", "- 股票代码:", "realtime"),
     Dimension("股票名称", "- 股票名称:", "realtime"),
     Dimension("数据日期", "- 数据日期:", "kline"),
-    Dimension("行业概念", "- 行业概念:", "realtime", applies_to=STOCK_ONLY),
+    Dimension("行业概念", "- 行业概念:", "sector_reference", applies_to=STOCK_ONLY),
     Dimension("总市值", "- 总市值:", "realtime", applies_to=STOCK_ONLY),
     Dimension("流通市值", "- 流通市值:", "realtime", applies_to=STOCK_ONLY),
     # 括号是"这个数还额外要谁的输入"，不是"两份数据拼起来"（那是 basic_info 里

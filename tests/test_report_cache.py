@@ -441,6 +441,18 @@ def test_fingerprint_covers_confs_json(tmp_path):
     assert cache_module._render_fingerprint(root) != before
 
 
+def test_fingerprint_includes_external_disclosed_industries(tmp_path, monkeypatch):
+    root = _fake_package(tmp_path / "pkg", {"cache.py": "x = 1\n"})
+    override = tmp_path / "reference"
+    override.mkdir()
+    monkeypatch.setenv("CONF_DIR", str(override))
+    source = override / "disclosed_industries.json"
+    source.write_text('{}', encoding='utf-8')
+    before = cache_module._render_fingerprint(root)
+    source.write_text('{"SH688825": {"industry": "集成电路"}}', encoding='utf-8')
+    assert cache_module._render_fingerprint(root) != before
+
+
 def test_fingerprint_covers_renames_and_new_empty_files(tmp_path):
     """只哈希内容不够：改名和新增空文件都改变了这个包是什么。"""
     root = _fake_package(tmp_path / "pkg", {"a.py": "x = 1\n"})

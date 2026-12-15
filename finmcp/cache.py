@@ -180,9 +180,10 @@ def _render_fingerprint(root: Optional[str] = None) -> str:
         # 连包目录都遍历不了。别静默退回一份更窄的名单——那正是这次出事的形态。
         sources = [(os.path.join(here, "cache.py"), True)]
     known = {os.path.realpath(path) for path, _ in sources}
-    conf = conf_path("indices.json")
-    if os.path.realpath(conf) not in known:
-        sources.append((conf, False))
+    for name in ("indices.json", "disclosed_industries.json"):
+        conf = conf_path(name)
+        if os.path.realpath(conf) not in known:
+            sources.append((conf, False))
     for path, required in sources:
         # 相对路径进哈希：光有内容的话，改名或加空文件都不会改指纹。
         parts.append(os.path.relpath(path, here))

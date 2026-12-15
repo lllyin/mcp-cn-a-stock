@@ -773,6 +773,33 @@ class TestStaticPriceEarnings:
             "- 市盈率(静): -84.59"
 
 
+@pytest.mark.parametrize(('value', 'expected'), [(-22.51, '-22.51'), (15.36, '15.36'),
+                                                (0, None), (np.nan, None), (np.inf, None),
+                                                (-np.inf, None)])
+def test_dynamic_pe_preserves_finite_values_without_static_pe_inputs(value, expected):
+    fp = StringIO()
+    build_basic_data(fp, 'SZ002068', {
+        'NAME': '黑猫股份', 'DATE': np.array([_ns(2026, 12, 15)]),
+        'PE_TTM': np.array([value]),
+    })
+    lines = [line for line in fp.getvalue().splitlines() if line.startswith('- 市盈率(动):')]
+    assert lines == ([] if expected is None else [f'- 市盈率(动): {expected}'])
+
+
+@pytest.mark.parametrize(('day', 'sectors', 'expected'), [
+    (26, [], None),
+    (27, [], '行业（GB/T 4754-2017 C39）：计算机、通信和其他电子设备制造业'),
+    (27, ['已有标签'], '已有标签'),
+])
+def test_disclosed_industry_fills_only_a_dated_sector_gap(day, sectors, expected):
+    fp = StringIO()
+    build_basic_data(fp, 'SH688825', {
+        'NAME': '长鑫科技', 'DATE': np.array([_ns(2026, 7, day)]), 'SECTOR': sectors,
+    })
+    lines = [line for line in fp.getvalue().splitlines() if line.startswith('- 行业概念:')]
+    assert lines == ([] if expected is None else [f'- 行业概念: {expected}'])
+
+
 class TestFinancialSectionSymbolCorrection:
     """交易所前缀写错时不能静默丢掉财务数据段。
 
