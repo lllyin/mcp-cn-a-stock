@@ -338,6 +338,80 @@ class TestAdjustmentDrift:
         assert len(diff.hard) == 5
 
 
+class TestVerifiedDividend:
+    @pytest.fixture
+    def replay(self):
+        path = verify.DEFAULT_BASELINE_DIR / "20260831082723_brief_SH603986_SZ300475_SZ300857_SZ300373.md"
+        base = verify.load_baseline(path)
+        old = base.payload.documents["SZ300373"]
+        # 除息后两版各两次回放一致的三段正文，不从验证器生成期望值。
+        adjusted = """## 价格
+- 当日: 132.460 开盘: 127.500 最高: 136.000 最低: 126.500
+- 5日均价: 120.920 最高: 136.000 最低: 104.850
+- 20日均价: 107.307 最高: 136.000 最低: 90.110
+- 60日均价: 87.386 最高: 136.000 最低: 65.200
+- 120日均价: 81.367 最高: 136.000 最低: 63.140
+- 240日均价: 71.609 最高: 136.000 最低: 47.780
+
+## 涨跌幅
+- 当日: 3.80%
+- 5日累计: 22.31%
+- 20日累计: 36.00%
+- 60日累计: 86.25%
+- 120日累计: 108.96%
+- 240日累计: 167.38%
+
+## 振幅
+- 当日: 7.44%
+- 5日振幅: 25.76%
+- 20日振幅: 42.77%
+- 60日振幅: 81.02%
+- 120日振幅: 89.55%
+- 240日振幅: 123.20%
+
+"""
+        return base, old, old[:old.index("## 价格")] + adjusted + old[old.index("## 成交量"):]
+
+    def test_exact_replay_is_audited_even_without_hard_differences(self, replay):
+        base, old, new = replay
+        day = verify.dt.date(2026, 11, 24)
+        diff = verify.compare_documents(old, new, "SZ300373", baseline=base, replay_day=day)
+        assert not diff.hard and len(diff.known) == 18
+        result = verify.CallResult(base.replay_spec, 0, new, "", 1.0)
+        text, failed, _ = verify.render_report(
+            verify.dt.datetime(2026, 11, 24), Path("config.json"), [], [(base, result, [diff])],
+            verify.LogScan(available=False, note="无日志"))
+        assert not failed
+        assert all(token in text for token in ("SZ300373", "2026-11-24", "0.50 元", "4650402.html"))
+
+    @pytest.mark.parametrize("wrong", ["symbol", "archive", "capture", "date", "before", "old"])
+    def test_event_cannot_be_reused_outside_the_verified_scope(self, replay, wrong):
+        base, old, new = replay
+        day = verify.dt.date(2026, 11, 23 if wrong == "before" else 24)
+        if wrong == "archive":
+            base.path = Path("another.md")
+        if wrong == "capture":
+            base.captured_on = "2026-11-24"
+        if wrong == "date":
+            base.replay_spec.args["date"] = "2026-06-24"
+        if wrong == "old":
+            old = old.replace("132.960", "132.961")
+        name = "SZ300374" if wrong == "symbol" else "SZ300373"
+        diff = verify.compare_documents(old, new, name, baseline=base, replay_day=day)
+        assert diff.hard and not diff.known
+
+    @pytest.mark.parametrize("value,error", [("132.460", "132.461"), ("136.000", "135.990"),
+                                              ("132.460", "132.490"),
+                                              ("36.00%", "36.01%"), ("123.20%", "123.21%"),
+                                              ("39.99", "999.99")])
+    def test_event_never_hides_an_unverified_value(self, replay, value, error):
+        base, old, new = replay
+        assert value in new
+        diff = verify.compare_documents(old, new.replace(value, error, 1), "SZ300373",
+                                        baseline=base, replay_day=verify.dt.date(2026, 12, 1))
+        assert any(error in d.new for d in diff.hard)
+
+
 class TestScore:
     def test_the_overall_score_is_the_weakest_link(self):
         """平均会把"一个源整层挂了"稀释成看着还行的分数。"""

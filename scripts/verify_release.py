@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import datetime as dt
+import hashlib
 import importlib.util
 import json
 import math
@@ -917,6 +918,53 @@ def _index_by_section(lines: list[str]) -> dict[str, list[str]]:
     return indexed
 
 
+# 只裁决这份归档里的单只股票，不改原始返回。文件名时间不是正文里的采集日。
+_YJ_ARCHIVE = "20260831082723_brief_SH603986_SZ300475_SZ300857_SZ300373.md"
+_YJ_ORIGINAL_SHA256 = "4021b8161509525f2dd29263487ffd108950abcf1a79a7293e67b60842bf05fc"
+_YJ_EX_DATE = dt.date(2026, 11, 24)
+_YJ_CASH = 0.50  # 每 10 股派 5 元，不转增
+_YJ_SOURCE = "https://m.nbd.com.cn/articles/2026-11-17/4650402.html"
+
+
+def _verified_dividend(
+    baseline: Baseline | None, replay_day: dt.date | None, name: str,
+    old_map: dict[str, list[str]], new_map: dict[str, list[str]], diffs: list[LineDiff],
+) -> str:
+    """仅在精确归档和全部 18 行均匹配时裁决；其他字段保留原判。"""
+    if (name != "SZ300373" or baseline is None or baseline.path.name != _YJ_ARCHIVE
+            or baseline.captured_on != "2026-09-12" or baseline.replay_spec is None
+            or baseline.replay_spec.tool != "brief"
+            or baseline.replay_spec.args != {"symbol": "SH603986,SZ300475,SZ300857,SZ300373", "date": "2026-06-23"}
+            or replay_day is None or replay_day < _YJ_EX_DATE
+            or new_map.get("基本数据 › - 股票代码") != [name]
+            or new_map.get("基本数据 › - 数据日期") != ["2026-06-23"]):
+        return ""
+
+    # 每个开高低收和均价都必须恰好下移每股派息额。报告只保留舍入后的
+    # 价格和百分比，无法精确逆推派生值；固定两版各两次回放核对过的显示值。
+    expected = {}
+    for period, change, amplitude in (
+        ("当日", "3.80%", "7.44%"), ("5日", "22.31%", "25.76%"),
+        ("20日", "36.00%", "42.77%"), ("60日", "86.25%", "81.02%"),
+        ("120日", "108.96%", "89.55%"), ("240日", "167.38%", "123.20%"),
+    ):
+        today = period == "当日"
+        key = "价格 › - " + (period if today else period + "均价")
+        expected[key] = _NUMBER.sub(lambda m: f"{float(m[0]) - _YJ_CASH:.3f}", old_map[key][0])
+        expected["涨跌幅 › - " + (period if today else period + "累计")] = change
+        expected["振幅 › - " + (period if today else period + "振幅")] = amplitude
+    if any(new_map.get(key) != [value] for key, value in expected.items()):
+        return ""
+    matched = [d for d in diffs if d.kind == "值变化" and d.key in expected]
+    if len(matched) != len(expected):
+        return ""
+    note = (f"{name} 扬杰科技 {_YJ_EX_DATE} 除息，每股 {_YJ_CASH:.2f} 元，"
+            f"已核对 {len(matched)} 行（[权益分派依据]({_YJ_SOURCE})）")
+    for diff in matched:
+        diff.kind, diff.note = "已知差异", note
+    return note
+
+
 def compare_documents(
     old: str,
     new: str,
@@ -924,6 +972,8 @@ def compare_documents(
     *,
     drop_live_only: bool = False,
     demote_live_values: bool = False,
+    baseline: Baseline | None = None,
+    replay_day: dt.date | None = None,
 ) -> DocumentDiff:
     def keep(line: str) -> bool:
         if not _meaningful(line):
@@ -958,6 +1008,11 @@ def compare_documents(
 
     diffs = _collapse_lost_sections(diffs)
     _classify(name, diffs)
+    # 已裁决的原始价格不能再按近似比例折叠。单个错价可能破坏等额平移，
+    # 却仍落在拆分算法的比例容差内。金额、日期或字段不符时保留硬差异。
+    if name == "SZ300373" and hashlib.sha256(old.encode()).hexdigest() == _YJ_ORIGINAL_SHA256:
+        dividend = _verified_dividend(baseline, replay_day, name, old_map, new_map, diffs)
+        return DocumentDiff(name, diffs, drift_note=dividend)
     note = _drift_note(diffs)
     # 平移也可能落入等比判据的容差内。派生涨跌幅来自同一组价格，
     # 不能作为独立的除息证据；保留硬差异，且不再尝试按拆分折叠。
@@ -2353,6 +2408,13 @@ def render_report(
             lines.append(f"| {baseline.path.name} | {baseline.spec.tool} | `{replay}` | {verdict} |")
         lines.append("")
 
+        # 即使全份通过，也须能从报告反查除息依据和适用的归档。
+        for baseline, _, diffs in regressions:
+            for document in diffs:
+                if document.drift_note and document.known and not document.hard:
+                    lines.append(f"- `{baseline.path.name}`：{document.drift_note}")
+        lines.append("")
+
         for baseline, result, diffs in regressions:
             # 只列真有差异的文档。折叠掉的那些（实时口径、复权漂移）在上面的汇总
             # 行里已经报过次数，这里再列一遍只会配出一张空表。
@@ -3056,6 +3118,8 @@ def main() -> int:
                             name,
                             drop_live_only=baseline.date_added,
                             demote_live_values=baseline.live_stale,
+                            baseline=baseline,
+                            replay_day=started.date(),
                         )
                     )
             bad = sum(len(diff.hard) for diff in diffs)
